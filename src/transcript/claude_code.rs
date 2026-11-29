@@ -1,11 +1,37 @@
 use std::path::{Path, PathBuf};
 
-use super::jsonl::{JsonlAdapter, find_project_transcript, jsonl_material, line_fingerprint};
-use super::{Result, Value, config_root, text_parts, valid_component};
+use super::jsonl::{
+    JsonlAdapter, find_project_transcript, first_record, jsonl_material, line_fingerprint,
+    recent_file_threads, session_files,
+};
+use super::{Result, ThreadSummary, Value, config_root, text_parts, valid_component};
 
 pub(super) struct ClaudeCode;
 
 impl JsonlAdapter for ClaudeCode {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>> {
+        let root = config_root("CLAUDE_CONFIG_DIR", ".claude")?.join("projects");
+        let files = session_files(&root, 2, |path| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+        })?;
+        recent_file_threads("claude-code", files, |path| {
+            let Some(id) = path
+                .file_stem()
+                .and_then(|id| id.to_str())
+                .filter(|id| valid_component(id))
+            else {
+                return Ok(None);
+            };
+            if !self.source_path(id).is_ok_and(|source| source == path) {
+                return Ok(None);
+            }
+            let Some(record) = first_record(self, path)? else {
+                return Ok(None);
+            };
+            Ok(Some((id.into(), record["cwd"].as_str().map(str::to_owned))))
+        })
+    }
+
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
         jsonl_material(
             path,

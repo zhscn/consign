@@ -1,11 +1,35 @@
 use std::path::{Path, PathBuf};
 
-use super::jsonl::{JsonlAdapter, find_project_transcript, jsonl_material, line_fingerprint};
-use super::{Result, Value, config_root, ensure, text_parts, valid_component};
+use super::jsonl::{
+    JsonlAdapter, find_project_transcript, first_record, jsonl_material, line_fingerprint,
+    recent_file_threads, session_files,
+};
+use super::{Result, ThreadSummary, Value, config_root, ensure, text_parts, valid_component};
 
 pub(super) struct Pi;
 
 impl JsonlAdapter for Pi {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>> {
+        let root = config_root("PI_CODING_AGENT_DIR", ".pi/agent")?.join("sessions");
+        let files = session_files(&root, 2, |path| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+        })?;
+        recent_file_threads("pi", files, |path| {
+            let Some(record) = first_record(self, path)? else {
+                return Ok(None);
+            };
+            let Some(id) = record["id"].as_str().filter(|id| valid_component(id)) else {
+                return Ok(None);
+            };
+            if record["type"] != "session"
+                || !self.source_path(id).is_ok_and(|source| source == path)
+            {
+                return Ok(None);
+            }
+            Ok(Some((id.into(), record["cwd"].as_str().map(str::to_owned))))
+        })
+    }
+
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
         jsonl_material(
             path,

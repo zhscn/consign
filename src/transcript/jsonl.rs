@@ -1,7 +1,10 @@
 use std::{
+    cmp::Reverse,
+    collections::HashSet,
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -9,9 +12,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use super::{ResolvedUserInputs, TranscriptAdapter, UserInputAddress};
+use super::{
+    ResolvedTranscript, THREAD_LIST_LIMIT, ThreadSummary, TranscriptAdapter, UserInputAddress,
+    valid_component,
+};
 
 pub(super) trait JsonlAdapter {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>>;
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value;
 
     fn source_path(&self, session_id: &str) -> Result<PathBuf>;
@@ -33,7 +40,11 @@ pub(super) trait JsonlAdapter {
 }
 
 impl<T: JsonlAdapter> TranscriptAdapter for T {
-    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInputs> {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>> {
+        JsonlAdapter::recent_threads(self)
+    }
+
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedTranscript> {
         let path = self.source_path(&address.session_id)?;
         let reader = self.open_reader(&path)?;
         read_input_section(self, address, path, reader, include_raw)
@@ -59,7 +70,7 @@ fn read_input_section<A: JsonlAdapter>(
     path: PathBuf,
     mut reader: impl BufRead,
     include_raw: bool,
-) -> Result<ResolvedUserInputs> {
+) -> Result<ResolvedTranscript> {
     let mut writer_version = None;
     let mut line = 0;
     let mut raw = String::new();
@@ -107,7 +118,7 @@ fn read_input_section<A: JsonlAdapter>(
         raw.clear();
     }
     let Some(input_id) = address.input_id.as_deref() else {
-        return Ok(ResolvedUserInputs::List {
+        return Ok(ResolvedTranscript::List {
             url: address.collection_url(),
             inputs,
         });
@@ -116,13 +127,13 @@ fn read_input_section<A: JsonlAdapter>(
         .context("user input not found or its recorded location no longer matches")?;
     let url = address.input_url(input_id);
     if include_raw {
-        Ok(ResolvedUserInputs::Raw {
+        Ok(ResolvedTranscript::Raw {
             url,
             raw: adapter.raw_material(&path, writer_version, jsonl),
             next_input_url,
         })
     } else {
-        Ok(ResolvedUserInputs::Text {
+        Ok(ResolvedTranscript::Text {
             url,
             user_input,
             model_outputs,
@@ -173,4 +184,74 @@ pub(super) fn find_project_transcript(
 pub(super) fn line_fingerprint(raw: &str) -> String {
     let line = raw.trim_end_matches('\n').trim_end_matches('\r');
     format!("{:x}", Sha256::digest(line.as_bytes()))
+}
+
+pub(super) fn session_files(
+    root: &Path,
+    depth: usize,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    if !root.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root)
+        .min_depth(depth)
+        .max_depth(depth)
+        .follow_links(false)
+    {
+        let entry = entry.with_context(|| format!("scan {}", root.display()))?;
+        if entry.file_type().is_file() && matches(entry.path()) {
+            files.push(entry.into_path());
+        }
+    }
+    Ok(files)
+}
+
+pub(super) fn first_record(adapter: &impl JsonlAdapter, path: &Path) -> Result<Option<Value>> {
+    let mut line = String::new();
+    adapter.open_reader(path)?.read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Ok(None);
+    }
+    serde_json::from_str(&line)
+        .with_context(|| format!("read {}", path.display()))
+        .map(Some)
+}
+
+pub(super) fn recent_file_threads(
+    harness: &str,
+    files: impl IntoIterator<Item = PathBuf>,
+    metadata: impl Fn(&Path) -> Result<Option<(String, Option<String>)>>,
+) -> Result<Vec<ThreadSummary>> {
+    let mut candidates = files
+        .into_iter()
+        .map(|path| Ok((Reverse(path.metadata()?.modified()?), path)))
+        .collect::<Result<Vec<_>>>()?;
+    candidates.sort_unstable();
+
+    let mut threads = Vec::new();
+    let mut seen = HashSet::new();
+    for (Reverse(modified), path) in candidates {
+        let Some((id, cwd)) = metadata(&path)? else {
+            continue;
+        };
+        if !valid_component(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let modified_at_ms = modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        threads.push(ThreadSummary::new(
+            harness,
+            &id,
+            cwd.as_deref(),
+            modified_at_ms,
+        ));
+        if threads.len() == THREAD_LIST_LIMIT {
+            break;
+        }
+    }
+    Ok(threads)
 }

@@ -21,7 +21,11 @@ struct UserInputAddress {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub enum ResolvedUserInputs {
+pub enum ResolvedTranscript {
+    Threads {
+        url: String,
+        threads: Vec<ThreadSummary>,
+    },
     List {
         url: String,
         inputs: Vec<UserInputSummary>,
@@ -40,9 +44,30 @@ pub enum ResolvedUserInputs {
 }
 
 #[derive(Serialize)]
+pub struct ThreadSummary {
+    session_id: String,
+    cwd: Option<String>,
+    modified_at_ms: u64,
+    inputs_url: String,
+}
+
+#[derive(Serialize)]
 pub struct UserInputSummary {
     url: String,
     preview: String,
+}
+
+const THREAD_LIST_LIMIT: usize = 20;
+
+impl ThreadSummary {
+    fn new(harness: &str, session_id: &str, cwd: Option<&str>, modified_at_ms: u64) -> Self {
+        Self {
+            session_id: session_id.into(),
+            cwd: cwd.map(str::to_owned),
+            modified_at_ms,
+            inputs_url: inputs_url(harness, session_id),
+        }
+    }
 }
 
 impl UserInputAddress {
@@ -74,10 +99,7 @@ impl UserInputAddress {
     }
 
     fn collection_url(&self) -> String {
-        format!(
-            "consign://harness/{}/{}/user_input",
-            self.harness, self.session_id
-        )
+        inputs_url(&self.harness, &self.session_id)
     }
 
     fn input_url(&self, input_id: &str) -> String {
@@ -95,6 +117,10 @@ impl UserInputAddress {
             preview,
         }
     }
+}
+
+fn inputs_url(harness: &str, session_id: &str) -> String {
+    format!("consign://harness/{harness}/{session_id}/user_input")
 }
 
 fn valid_component(value: &str) -> bool {
@@ -129,7 +155,24 @@ fn text_parts(item: &Value) -> String {
         .join("\n")
 }
 
-pub fn resolve(raw: &str, url: &Url, include_raw: bool) -> Result<ResolvedUserInputs> {
+pub fn resolve(raw: &str, url: &Url, include_raw: bool) -> Result<ResolvedTranscript> {
+    if let Some(harness) = url
+        .path()
+        .strip_prefix('/')
+        .filter(|path| !path.contains('/'))
+    {
+        ensure!(
+            raw == format!("consign://harness/{harness}"),
+            "expected a canonical Consign thread list URL"
+        );
+        ensure!(!include_raw, "--raw requires a single user input URL");
+        let adapter =
+            adapter_for(harness).with_context(|| format!("unsupported harness: {harness}"))?;
+        return Ok(ResolvedTranscript::Threads {
+            url: raw.into(),
+            threads: adapter.recent_threads()?,
+        });
+    }
     let address = UserInputAddress::parse(raw, url)?;
     ensure!(
         !include_raw || address.input_id.is_some(),
@@ -153,5 +196,6 @@ fn adapter_for(name: &str) -> Option<&'static dyn TranscriptAdapter> {
 }
 
 trait TranscriptAdapter {
-    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInputs>;
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>>;
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedTranscript>;
 }

@@ -143,6 +143,8 @@ consign://handle/review                                命名流程入口（对�
 
 `consign resolve` 直接读取本机原生记录，解析 `consign://harness/<harness>/<session_id>/user_input/<id>`。结果从目标用户输入开始，在下一条用户输入前结束。
 
+`consign://harness/<harness>` 按修改时间倒序列出最多 20 条本地 Thread。Thread 指 Harness 的顶层会话，是人工交互轨迹的入口。适配器依据原生元数据省略明确标记的内部子会话。人工 fork 和来源未能确认的会话仍可发现。输出包含集合链接 `url` 和 `threads`。每项包含 `session_id`、`cwd`、`modified_at_ms` 和 `inputs_url`。日志适配器使用文件修改时间，OpenCode 使用原生会话更新时间。`modified_at_ms` 为 Unix 毫秒。工作目录无法确定时，`cwd` 为 `null`。Codex 包含归档会话，`agy` 仅提供存在 `transcript_full.jsonl` 的会话。若同一会话的 SQLite 元数据恰好记录了一个本地工作区 URI，`cwd` 取解码后的工作区路径。
+
 省略末尾的 `/<id>` 会读取该会话的输入列表。输出包含集合链接 `url` 和按原始记录顺序排列的 `inputs`，每项提供可解析的 `url` 和文本 `preview`。`--raw` 用于读取单条输入所在片段的原始记录。
 
 - **输出结构**：

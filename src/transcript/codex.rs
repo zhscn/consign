@@ -1,16 +1,52 @@
-use std::io::BufRead;
-
-use std::path::{Path, PathBuf};
+use std::{
+    io::BufRead,
+    path::{Path, PathBuf},
+};
 use walkdir::WalkDir;
 
 use super::jsonl::{
-    JsonlAdapter, jsonl_material, line_fingerprint, open_plain_jsonl, open_zstd_jsonl,
+    JsonlAdapter, first_record, jsonl_material, line_fingerprint, open_plain_jsonl,
+    open_zstd_jsonl, recent_file_threads,
 };
-use super::{Context, Result, Value, bail, config_root, ensure, text_parts, valid_component};
+use super::{
+    Context, Result, ThreadSummary, Value, bail, config_root, ensure, text_parts, valid_component,
+};
 
 pub(super) struct Codex;
 
 impl JsonlAdapter for Codex {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>> {
+        let root = config_root("CODEX_HOME", ".codex")?;
+        let mut files = Vec::new();
+        for dir in ["sessions", "archived_sessions"].map(|name| root.join(name)) {
+            if dir.try_exists()? {
+                for entry in rollout_files(&dir) {
+                    files.push(entry?.into_path());
+                }
+            }
+        }
+        recent_file_threads("codex", files, |path| {
+            let Some(record) = first_record(self, path)? else {
+                return Ok(None);
+            };
+            let payload = &record["payload"];
+            let Some(id) = payload["id"].as_str().filter(|id| valid_component(id)) else {
+                return Ok(None);
+            };
+            if record["type"] != "session_meta"
+                || payload["parent_thread_id"].is_string()
+                || payload["source"].get("subagent").is_some()
+                || codex_source(&root, id)? != path
+            {
+                return Ok(None);
+            }
+            Ok(Some((
+                id.into(),
+                payload["cwd"].as_str().map(str::to_owned),
+            )))
+        })
+    }
+
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
         jsonl_material(
             path,
@@ -87,6 +123,25 @@ impl JsonlAdapter for Codex {
     }
 }
 
+fn rollout_files(dir: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry>> {
+    WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return Some(Err(error).with_context(|| format!("scan {}", dir.display())));
+                }
+            };
+            let filename = entry.file_name().to_string_lossy();
+            (entry.file_type().is_file()
+                && filename.starts_with("rollout-")
+                && (filename.ends_with(".jsonl") || filename.ends_with(".jsonl.zst")))
+            .then_some(Ok(entry))
+        })
+}
+
 fn codex_source(root: &Path, session: &str) -> Result<PathBuf> {
     let suffix = format!("-{session}.jsonl");
     let compressed_suffix = format!("{suffix}.zst");
@@ -96,13 +151,10 @@ fn codex_source(root: &Path, session: &str) -> Result<PathBuf> {
             continue;
         }
         let mut found: Option<PathBuf> = None;
-        for entry in WalkDir::new(&dir).follow_links(false) {
-            let entry = entry.with_context(|| format!("scan {}", dir.display()))?;
+        for entry in rollout_files(&dir) {
+            let entry = entry?;
             let filename = entry.file_name().to_string_lossy();
-            if !entry.file_type().is_file()
-                || !filename.starts_with("rollout-")
-                || !(filename.ends_with(&suffix) || filename.ends_with(&compressed_suffix))
-            {
+            if !(filename.ends_with(&suffix) || filename.ends_with(&compressed_suffix)) {
                 continue;
             }
             if let Some(previous) = &found {

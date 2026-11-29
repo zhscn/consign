@@ -5,14 +5,67 @@ use std::{
 };
 
 use super::{
-    Context, ResolvedUserInputs, Result, TranscriptAdapter, UserInputAddress, Value, ensure,
-    valid_component,
+    Context, ResolvedTranscript, Result, THREAD_LIST_LIMIT, ThreadSummary, TranscriptAdapter,
+    UserInputAddress, Value, ensure, valid_component,
 };
 
 pub(super) struct OpenCode;
 
 impl TranscriptAdapter for OpenCode {
-    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInputs> {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>> {
+        let query = format!(
+            "SELECT id, directory, time_updated FROM session ORDER BY time_updated DESC, id LIMIT {THREAD_LIST_LIMIT}"
+        );
+        let output = Command::new("opencode")
+            .args(["db", &query, "--format", "json", "--pure"])
+            .output()
+            .context("run opencode from PATH")?;
+        let output = if output.status.success() && !output.stdout.is_empty() {
+            output
+        } else {
+            Command::new("opencode")
+                .args([
+                    "session",
+                    "list",
+                    "--max-count",
+                    &THREAD_LIST_LIMIT.to_string(),
+                    "--format",
+                    "json",
+                    "--pure",
+                ])
+                .output()
+                .context("list OpenCode sessions")?
+        };
+        ensure!(
+            output.status.success(),
+            "OpenCode session list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        if output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<Value> =
+            serde_json::from_slice(&output.stdout).context("invalid OpenCode session list")?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let id = row["id"].as_str().filter(|id| valid_component(id))?;
+                let modified = row["time_updated"]
+                    .as_u64()
+                    .or_else(|| row["updated"].as_u64())
+                    .or_else(|| row["time"]["updated"].as_u64())?;
+                Some(ThreadSummary::new(
+                    "opencode",
+                    id,
+                    row["directory"].as_str(),
+                    modified,
+                ))
+            })
+            .take(THREAD_LIST_LIMIT)
+            .collect())
+    }
+
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedTranscript> {
         let (mut file, mut command) = opencode_export(&["export"], &address.session_id)?;
         if !command.status.success() {
             (file, command) = opencode_export(&["session", "export"], &address.session_id)?;
@@ -73,7 +126,7 @@ impl TranscriptAdapter for OpenCode {
             }
         }
         let Some(input_id) = address.input_id.as_deref() else {
-            return Ok(ResolvedUserInputs::List {
+            return Ok(ResolvedTranscript::List {
                 url: address.collection_url(),
                 inputs,
             });
@@ -81,7 +134,7 @@ impl TranscriptAdapter for OpenCode {
         let start = start.context("OpenCode user input not found")?;
         let url = address.input_url(input_id);
         if include_raw {
-            return Ok(ResolvedUserInputs::Raw {
+            return Ok(ResolvedTranscript::Raw {
                 url,
                 next_input_url,
                 raw: serde_json::json!({
@@ -93,7 +146,7 @@ impl TranscriptAdapter for OpenCode {
                 }),
             });
         }
-        Ok(ResolvedUserInputs::Text {
+        Ok(ResolvedTranscript::Text {
             url,
             next_input_url,
             user_input: text(&messages[start]),

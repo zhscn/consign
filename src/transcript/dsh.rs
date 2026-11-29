@@ -4,13 +4,39 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::jsonl::{
-    JsonlAdapter, jsonl_material, line_fingerprint, open_plain_jsonl, open_zstd_jsonl,
+    JsonlAdapter, first_record, jsonl_material, line_fingerprint, open_plain_jsonl,
+    open_zstd_jsonl, recent_file_threads, session_files,
 };
-use super::{Context, Result, Value, config_root, ensure, text_parts, valid_component};
+use super::{
+    Context, Result, ThreadSummary, Value, config_root, ensure, text_parts, valid_component,
+};
 
 pub(super) struct Dsh;
 
 impl JsonlAdapter for Dsh {
+    fn recent_threads(&self) -> Result<Vec<ThreadSummary>> {
+        let root = config_root("DSH_HOME", ".dsh")?.join("sessions");
+        let files = session_files(&root, 3, |path| {
+            path.file_name()
+                .is_some_and(|name| name == "session.v4.jsonl" || name == "session.v4.jsonl.zstd")
+        })?;
+        recent_file_threads("dsh", files, |path| {
+            let Some(record) = first_record(self, path)? else {
+                return Ok(None);
+            };
+            let Some(id) = record["id"].as_str().filter(|id| valid_component(id)) else {
+                return Ok(None);
+            };
+            if record["origin"] == "subagent"
+                || self.header(id, &record).is_err()
+                || !dsh_source(&root, id).is_ok_and(|source| source == path)
+            {
+                return Ok(None);
+            }
+            Ok(Some((id.into(), record["cwd"].as_str().map(str::to_owned))))
+        })
+    }
+
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
         jsonl_material(
             path,

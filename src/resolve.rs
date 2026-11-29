@@ -7,7 +7,7 @@ use crate::transcript;
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ResolvedLink {
-    Transcript(transcript::ResolvedUserInputs),
+    Transcript(transcript::ResolvedTranscript),
 }
 
 pub fn resolve(raw: &str, include_raw: bool) -> Result<ResolvedLink> {

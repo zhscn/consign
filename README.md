@@ -25,10 +25,16 @@ Consign 将协作轨迹与通信机制从单个会话的上下文窗口中剥离
 
 `consign resolve` 从本机记录读取链接指向的用户输入和下一条用户输入前的模型输出。`next_input_url` 指向下一条用户输入，便于连续读取。
 
-省略末尾的输入 ID 可以列出会话内的用户输入。结果按原始记录顺序排列，每项包含链接和前 120 个 Unicode 字符的文本预览，超出时加省略号。
+构建后，打开 `consign://harness/<harness>` 可发现最近的 Thread。Thread 是 Harness 的顶层会话，也是人在原生客户端中发起或继续对话的入口。Codex 和 DSH 会省略原生记录明确标记的子 agent 会话。`threads` 最多包含 20 项，每项提供原生会话 ID（`session_id`）、修改时间和输入列表链接。原生记录提供工作目录时，结果也会包含它。
 
 ```sh
 cargo build --locked
+./target/debug/consign resolve 'consign://harness/codex'
+```
+
+省略末尾的输入 ID 可以列出会话内的用户输入。结果按原始记录顺序排列，每项包含链接和前 120 个 Unicode 字符的文本预览，超出时加省略号。
+
+```sh
 ./target/debug/consign resolve 'consign://harness/<harness>/<session_id>/user_input'
 ./target/debug/consign resolve 'consign://harness/<harness>/<session_id>/user_input/<id>'
 ```
