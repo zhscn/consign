@@ -25,8 +25,11 @@ Consign 将协作轨迹与通信机制从单个会话的上下文窗口中剥离
 
 `consign resolve` 从本机记录读取链接指向的用户输入和下一条用户输入前的模型输出。`next_input_url` 指向下一条用户输入，便于连续读取。
 
+省略末尾的输入 ID 可以列出会话内的用户输入。结果按原始记录顺序排列，每项包含链接和前 120 个 Unicode 字符的文本预览，超出时加省略号。
+
 ```sh
 cargo build --locked
+./target/debug/consign resolve 'consign://harness/<harness>/<session_id>/user_input'
 ./target/debug/consign resolve 'consign://harness/<harness>/<session_id>/user_input/<id>'
 ```
 

@@ -143,6 +143,8 @@ consign://handle/review                                命名流程入口（对�
 
 `consign resolve` 直接读取本机原生记录，解析 `consign://harness/<harness>/<session_id>/user_input/<id>`。结果从目标用户输入开始，在下一条用户输入前结束。
 
+省略末尾的 `/<id>` 会读取该会话的输入列表。输出包含集合链接 `url` 和按原始记录顺序排列的 `inputs`，每项提供可解析的 `url` 和文本 `preview`。`--raw` 用于读取单条输入所在片段的原始记录。
+
 - **输出结构**：
   - 默认输出 JSON 包含 `url`、`user_input`、`model_outputs`（该段内可识别的模型文本列表）和 `next_input_url`。
   - 传入 `--raw` 时返回 `url`、`raw` 和 `next_input_url`，其中 `raw` 包含原始材料、来源路径与读法说明：日志类适配器在 `raw.jsonl` 中保留该段的原始记录行，OpenCode 在 `raw.json` 中保留导出的会话信息与该段消息。

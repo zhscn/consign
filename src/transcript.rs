@@ -16,12 +16,16 @@ use url::Url;
 struct UserInputAddress {
     harness: String,
     session_id: String,
-    input_id: String,
+    input_id: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub enum ResolvedUserInput {
+pub enum ResolvedUserInputs {
+    List {
+        url: String,
+        inputs: Vec<UserInputSummary>,
+    },
     Text {
         url: String,
         user_input: String,
@@ -35,34 +39,61 @@ pub enum ResolvedUserInput {
     },
 }
 
+#[derive(Serialize)]
+pub struct UserInputSummary {
+    url: String,
+    preview: String,
+}
+
 impl UserInputAddress {
     fn parse(raw: &str, url: &Url) -> Result<Self> {
         let segments = url.path_segments().context("expected a hierarchical URL")?;
-        let [harness_name, session_id, "user_input", input_id] = segments.collect::<Vec<_>>()[..]
-        else {
-            bail!("expected consign://harness/<harness>/<session_id>/user_input/<id>");
+        let segments: Vec<_> = segments.collect();
+        let (harness_name, session_id, input_id) = match segments.as_slice() {
+            [harness, session, "user_input"] => (*harness, *session, None),
+            [harness, session, "user_input", input] => (*harness, *session, Some(*input)),
+            _ => bail!("expected consign://harness/<harness>/<session_id>/user_input[/<id>]"),
         };
         ensure!(
-            valid_component(session_id) && valid_component(input_id),
+            valid_component(session_id) && input_id.is_none_or(valid_component),
             "invalid session or input ID"
         );
         let address = Self {
             harness: harness_name.into(),
             session_id: session_id.into(),
-            input_id: input_id.into(),
+            input_id: input_id.map(str::to_owned),
         };
         ensure!(
-            raw == address.input_url(&address.input_id),
+            raw == match input_id {
+                Some(id) => address.input_url(id),
+                None => address.collection_url(),
+            },
             "expected a canonical Consign input URL"
         );
         Ok(address)
     }
 
-    fn input_url(&self, input_id: &str) -> String {
+    fn collection_url(&self) -> String {
         format!(
-            "consign://harness/{}/{}/user_input/{input_id}",
+            "consign://harness/{}/{}/user_input",
             self.harness, self.session_id
         )
+    }
+
+    fn input_url(&self, input_id: &str) -> String {
+        format!("{}/{input_id}", self.collection_url())
+    }
+
+    fn input_summary(&self, id: &str, text: &str) -> UserInputSummary {
+        let mut chars = text.chars();
+        let mut preview: String = chars.by_ref().take(120).collect();
+        if chars.next().is_some() {
+            preview.push('…');
+        }
+        UserInputSummary {
+            url: self.input_url(id),
+            preview,
+        }
     }
 }
 
@@ -98,8 +129,12 @@ fn text_parts(item: &Value) -> String {
         .join("\n")
 }
 
-pub fn resolve(raw: &str, url: &Url, include_raw: bool) -> Result<ResolvedUserInput> {
+pub fn resolve(raw: &str, url: &Url, include_raw: bool) -> Result<ResolvedUserInputs> {
     let address = UserInputAddress::parse(raw, url)?;
+    ensure!(
+        !include_raw || address.input_id.is_some(),
+        "--raw requires a single user input URL"
+    );
     let adapter = adapter_for(&address.harness)
         .with_context(|| format!("unsupported harness: {}", address.harness))?;
     adapter.resolve(&address, include_raw)
@@ -118,5 +153,5 @@ fn adapter_for(name: &str) -> Option<&'static dyn TranscriptAdapter> {
 }
 
 trait TranscriptAdapter {
-    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInput>;
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInputs>;
 }

@@ -5,14 +5,14 @@ use std::{
 };
 
 use super::{
-    Context, ResolvedUserInput, Result, TranscriptAdapter, UserInputAddress, Value, ensure,
+    Context, ResolvedUserInputs, Result, TranscriptAdapter, UserInputAddress, Value, ensure,
     valid_component,
 };
 
 pub(super) struct OpenCode;
 
 impl TranscriptAdapter for OpenCode {
-    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInput> {
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInputs> {
         let (mut file, mut command) = opencode_export(&["export"], &address.session_id)?;
         if !command.status.success() {
             (file, command) = opencode_export(&["session", "export"], &address.session_id)?;
@@ -33,6 +33,16 @@ impl TranscriptAdapter for OpenCode {
         let messages = export["messages"]
             .as_array()
             .context("OpenCode export has no messages array")?;
+        let text = |message: &Value| {
+            opencode_parts(message)
+                .filter(|part| {
+                    part["type"] == "text" && part["synthetic"] != true && part["ignored"] != true
+                })
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut inputs = Vec::new();
         let mut start = None;
         let mut end = messages.len();
         let mut next_input_url = None;
@@ -56,14 +66,22 @@ impl TranscriptAdapter for OpenCode {
                 next_input_url = Some(address.input_url(&id));
                 break;
             }
-            if id == address.input_id {
-                start = Some(index);
+            match address.input_id.as_deref() {
+                None => inputs.push(address.input_summary(&id, &text(message))),
+                Some(input_id) if id == input_id => start = Some(index),
+                Some(_) => {}
             }
         }
+        let Some(input_id) = address.input_id.as_deref() else {
+            return Ok(ResolvedUserInputs::List {
+                url: address.collection_url(),
+                inputs,
+            });
+        };
         let start = start.context("OpenCode user input not found")?;
-        let url = address.input_url(&address.input_id);
+        let url = address.input_url(input_id);
         if include_raw {
-            return Ok(ResolvedUserInput::Raw {
+            return Ok(ResolvedUserInputs::Raw {
                 url,
                 next_input_url,
                 raw: serde_json::json!({
@@ -75,16 +93,7 @@ impl TranscriptAdapter for OpenCode {
                 }),
             });
         }
-        let text = |message: &Value| {
-            opencode_parts(message)
-                .filter(|part| {
-                    part["type"] == "text" && part["synthetic"] != true && part["ignored"] != true
-                })
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        Ok(ResolvedUserInput::Text {
+        Ok(ResolvedUserInputs::Text {
             url,
             next_input_url,
             user_input: text(&messages[start]),

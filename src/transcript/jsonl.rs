@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use super::{ResolvedUserInput, TranscriptAdapter, UserInputAddress};
+use super::{ResolvedUserInputs, TranscriptAdapter, UserInputAddress};
 
 pub(super) trait JsonlAdapter {
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value;
@@ -33,7 +33,7 @@ pub(super) trait JsonlAdapter {
 }
 
 impl<T: JsonlAdapter> TranscriptAdapter for T {
-    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInput> {
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInputs> {
         let path = self.source_path(&address.session_id)?;
         let reader = self.open_reader(&path)?;
         read_input_section(self, address, path, reader, include_raw)
@@ -59,10 +59,11 @@ fn read_input_section<A: JsonlAdapter>(
     path: PathBuf,
     mut reader: impl BufRead,
     include_raw: bool,
-) -> Result<ResolvedUserInput> {
+) -> Result<ResolvedUserInputs> {
     let mut writer_version = None;
     let mut line = 0;
     let mut raw = String::new();
+    let mut inputs = Vec::new();
     let mut selected_input = None;
     let mut next_input_url = None;
     let mut model_outputs = Vec::new();
@@ -82,11 +83,15 @@ fn read_input_section<A: JsonlAdapter>(
                 next_input_url = Some(address.input_url(&id));
                 break;
             }
-            if id == address.input_id {
-                selected_input = Some(text);
-                if include_raw {
-                    jsonl.push_str(&raw);
+            match address.input_id.as_deref() {
+                None => inputs.push(address.input_summary(&id, &text)),
+                Some(input_id) if id == input_id => {
+                    selected_input = Some(text);
+                    if include_raw {
+                        jsonl.push_str(&raw);
+                    }
                 }
+                Some(_) => {}
             }
         } else if selected_input.is_some() {
             if include_raw {
@@ -101,17 +106,23 @@ fn read_input_section<A: JsonlAdapter>(
         }
         raw.clear();
     }
+    let Some(input_id) = address.input_id.as_deref() else {
+        return Ok(ResolvedUserInputs::List {
+            url: address.collection_url(),
+            inputs,
+        });
+    };
     let user_input = selected_input
         .context("user input not found or its recorded location no longer matches")?;
-    let url = address.input_url(&address.input_id);
+    let url = address.input_url(input_id);
     if include_raw {
-        Ok(ResolvedUserInput::Raw {
+        Ok(ResolvedUserInputs::Raw {
             url,
             raw: adapter.raw_material(&path, writer_version, jsonl),
             next_input_url,
         })
     } else {
-        Ok(ResolvedUserInput::Text {
+        Ok(ResolvedUserInputs::Text {
             url,
             user_input,
             model_outputs,
