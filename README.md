@@ -1,42 +1,53 @@
 # Consign
 
-Consign 读取本机 agent 会话。给定一条用户输入的链接，它返回这条输入和下一条用户输入之前可识别的模型文本。需要核对细节时，可以读取同一段的原始记录。
+Consign 为跨 Agent 会话协作提供本地基础设施。它的设计包括面向 Agent 的进程间通信（Agent IPC）和工作账本。
+
+在复杂的工程任务中，工作往往分散在 Codex、agy、Claude Code、OpenCode 等多个执行环境（Harness）的独立会话里：不同模型各有所长，需要在排查、设计、实现与审查之间交叉验证，而关键工程取舍由人拍板。如今单个会话已经具备局部执行能力，真正的瓶颈在于**跨会话的因果连接**——人被迫充当串行路由器，在不同终端之间回忆出处、翻找历史、复制粘贴上下文。
+
+Consign 将协作轨迹与通信机制从单个会话的上下文窗口中剥离出来，下沉为本地基础设施。传统 IPC 在进程间传递数据结构；Consign 在具备认知能力的会话与人之间传递**意图（Intent）、不可变引用（Immutable References）与工作契约**，让局部认知成果脱离原会话生命周期，转化为其他会话可直接按需消费的公共事实。
+
+## 核心设计
+
+- **传递 `Intent + References`，而非搬运 Context**：跨会话交接的最小原语是 `Recipient + Intent + References`。Consign 不替发送方把引用拼接成庞大的 prompt，也不替接收方预判哪些背景值得读；接收方按需展开引用。固定后的证据引用可以独立于原会话保留。
+- **对等通信语义，不对等权限与唤醒**：原生会话（Session）是一等通信端点，交接只记录历史血缘（Lineage）而不构成树状主从控制。操作者与 Agent 共享同一套寻址、消息与账本语义，但**最终裁决权归操作者**（人类特权通道与机器通道物理隔离），且**投递与唤醒解耦**：
+  - **订阅会话**：由操作者在官方客户端内推进，Consign 绝不从外部自动注入输入，仅通过注入的 MCP 工具与后台原生日志观察接入协作网络；
+  - **API 会话与后台处理器**：携带按量计费 API key 运行，可由系统按事件自动唤醒。
+- **单环节独立交付与系统不变量**：默认每个会话只专注交付一个明确界定的环节，独立审查会话只读产物快照与有效决定，不继承作者会话的推理偏见。框架在底层守住跨步骤不变量：作者与审查者血缘隔离、基于决定集版本（`decision_version`）的乐观并发准入、操作者介入与纠偏留痕，以及崩溃恢复时的副作用核对。
+- **持久的账本，临时的界面**：工作流与账本持久存在，而交互界面随具体裁决事项按需组合、用完即弃。通过以声明式带属性文本（Attributed Text）为核心的界面宿主，`consign://` 链接成为贯穿各会话 Buffer 与决策视图的超文本主干，同时始终遵守“事实与动作源于内核、提交时校验最新状态版本、账本只记决定不存界面”的契约。
+
+## 架构文档
+
+- [DESIGN.md](DESIGN.md)：核心问题背景、概念模型、六大最小内核原语（`Address` / `Reference` / `Message` / `Stream` / `Subscription` / `Policy`）与关键机制设计
+- [INTERACTION.md](INTERACTION.md)：人机交互立场、界面与内核的三条契约、声明式带属性文本媒介，以及界面宿主的七条架构边界
+- [IMPLEMENTATION.md](IMPLEMENTATION.md)：系统进程拓扑、寻址语法、SQLite 数据模型、状态机契约、同机安全边界与各 Harness 接入规格
+
+## 读取会话
+
+`consign resolve` 从本机记录读取链接指向的用户输入和下一条用户输入前的模型输出。`next_input_url` 指向下一条用户输入，便于连续读取。
 
 ```sh
 cargo build --locked
 ./target/debug/consign resolve 'consign://harness/<harness>/<session_id>/user_input/<id>'
 ```
 
-输出为 JSON，包含 `url`、`user_input` 和 `model_outputs`。加上 `--raw` 会返回 `url` 和 `raw`，其中包含原始材料、来源和读法。每个适配器按原生格式组织材料。日志适配器在 `raw.jsonl` 中保留原始记录，OpenCode 在 `raw.json` 中保留导出的会话信息和该段消息。两种模式都返回 `next_input_url`，可用来继续读取下一段。尚无下一条输入时，该字段为 `null`，结果覆盖本次读取时已有的完整记录。
-
-## 输入链接
-
-| Harness | 会话 ID | 输入 ID |
-| --- | --- | --- |
-| `codex` | rollout 首行 `session_meta.payload.id` | `item-<原生 ID>`，来自 `item_completed.payload.item.id` 且 item 类型为 `UserMessage`。旧 `user_message` 或缺少可用原生 ID 的记录用 `L<行号>-<SHA-256>`。 |
-| `agy` | conversation UUID | `S<step_index>-<SHA-256>`，来自 `USER_EXPLICIT / USER_INPUT` 步骤。 |
-| `dsh` | 首行 `session.id`，即头记录的顶层 `id` | `item-<原生 ID>`，来自 `user/message` 的 `data.id`。仅 `data.source.kind = "user"` 的消息构成输入边界。缺少可用原生 ID 时用 `L<行号>-<SHA-256>`。 |
-| `pi` | 会话头记录的 `id` | `item-<条目 ID>`，来自用户 `message` 记录的顶层 `id`。 |
-| `claude-code` | 主会话 JSONL 的文件名，去掉扩展名 | `item-<消息 UUID>`，来自用户记录的 `uuid`。 |
-| `opencode` | 导出的 `info.id` | `item-<消息 ID>`，来自用户消息的 `info.id`。 |
-
-行号从 1 开始。哈希是该行原始 UTF-8 字节的 SHA-256 十六进制小写表示，计算时去除行尾换行符。比如已知 rollout 的第 17 行是旧式用户消息，可以这样生成输入 ID：
+需要核对工具调用或内部事件等细节时，加上 `--raw` 获取该片段的原始记录。
 
 ```sh
-sed -n '17p' "$rollout" |
-  python3 -c 'import hashlib, sys; print("L17-" + hashlib.sha256(sys.stdin.buffer.readline().rstrip(b"\n").rstrip(b"\r")).hexdigest())'
+./target/debug/consign resolve --raw 'consign://harness/<harness>/<session_id>/user_input/<id>'
 ```
 
-Codex 从 `$CODEX_HOME`（默认 `~/.codex`）下的 `sessions` 或 `archived_sessions` 读取 `.jsonl` 和 `.jsonl.zst`。 `agy` 从 `~/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript_full.jsonl` 读取。部分 `agy` 会话缺少这份 transcript，有文件时也可能缺少个别步骤。
+### 支持的 Harness
 
-DSH 从 `$DSH_HOME`（默认 `~/.dsh`）下的 `sessions/<project>/<session_id>/` 读取当前 V4 generation，支持 `session.v4.jsonl` 和 `session.v4.jsonl.zstd`。Goal、运行时上下文等注入消息留在原始记录里。可读输出来自 `assistant/message` 的文本块。
+| Harness | 数据来源 | 环境变量 / 默认位置 |
+| --- | --- | --- |
+| `codex` | 本地会话与归档记录 | `$CODEX_HOME`（默认 `~/.codex`） |
+| `agy` | 本地会话 transcript | `~/.gemini/antigravity-cli/brain/<session_id>/` |
+| `dsh` | 本地 V4 会话记录 | `$DSH_HOME`（默认 `~/.dsh`） |
+| `pi` | 本地会话记录 | `$PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`） |
+| `claude-code` | 本地项目会话记录 | `$CLAUDE_CONFIG_DIR`（默认 `~/.claude`） |
+| `opencode` | 官方 CLI 导出 | 调用 `PATH` 上的 `opencode` |
 
-Pi 从 `$PI_CODING_AGENT_DIR/sessions/<project>/` 读取 `<timestamp>_<session_id>.jsonl`，默认 agent 目录为 `~/.pi/agent`。解析按文件顺序，原始记录保留分支关系 `parentId`。
+链接格式为 `consign://harness/<harness>/<session_id>/user_input/<id>`：
 
-Claude Code 从 `$CLAUDE_CONFIG_DIR/projects/<project>/<session_id>.jsonl` 读取主会话，默认配置目录为 `~/.claude`。工具结果、内部上下文和压缩摘要留在原始记录里。Pi 和 Claude Code 缺少可用的原生输入 ID 时，都用 `L<行号>-<SHA-256>` 定位。
-
-OpenCode 通过 PATH 上的官方 CLI 导出会话。可以用 `opencode export <session_id>` 或 `opencode session export <session_id>` 查看会话和消息 ID，具体命令取决于 OpenCode 版本。分段以含有正常文本或附件的用户消息为边界，合成或被忽略的内容仍可在原始导出记录中查看。
-
-链接依赖本地原始材料。原生记录被清理时，链接会失效。使用位置和哈希定位的链接也会在该记录变化或移位后失效。
-
-[DESIGN.md](DESIGN.md)、[IMPLEMENTATION.md](IMPLEMENTATION.md) 和 [INTERACTION.md](INTERACTION.md) 描述更广的设计范围。
+- `<session_id>` 为各 Harness 的原生会话 ID；
+- `<id>` 优先使用用户消息的原生条目 ID（`item-<原生 ID>`）；原生记录无条目 ID 时，使用步骤或行号加内容哈希（`S<step_index>-<SHA-256>` 或 `L<行号>-<SHA-256>`）定位。

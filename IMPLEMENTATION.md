@@ -69,11 +69,11 @@ flowchart TB
 
 - **单进程启动与私有状态目录**：单机部署时，`consign up` 在单进程内启动全部组件。状态目录（默认 `$XDG_STATE_HOME/consign` 或 `~/.local/state/consign`）强制校验 `0700` 私有权限，并通过文件锁 `daemon.lock` 防止多实例并发写坏同一个数据库；每个状态目录通过 `observation_config` 唯一绑定一个原生会话根目录。
 - **双通道物理隔离**：守护进程分别监听 `query.sock`（底层绑定 SQLite `PRAGMA query_only = true` 的只读连接，供全局 MCP 进程与普通查询使用）与 `operator.sock`（具备写入权限的人类特权接口，供片段固定 `pin`、消息确认、策略审批与决定录入使用）。客户端可通过流式事件或按 `events.seq` 游标增量拉取状态变更。
-- **存储演进与多机扩展**：单机阶段在 SQLite 上实现完整的只追加流、消费游标、乐观准入与唯一约束去重；接口严格按流、游标、持久消费者与确认语义抽象，后续可平滑替换底层消息中间件。多机阶段中，各节点的原生会话由 `sessions.node_id` 标识，每台工作机运行轻量级 `consign worker`，负责本机日志观察上报、MCP 代理转发以及本机 API 驱动进程管理。
+- **存储演进与多机扩展**：单机部署使用 SQLite 提供完整的只追加流、消费游标、乐观准入与唯一约束去重；接口严格按流、游标、持久消费者与确认语义抽象，后续可平滑替换底层消息中间件。多机部署中，各节点的原生会话由 `sessions.node_id` 标识，每台工作机运行轻量级 `consign worker`，负责本机日志观察上报、MCP 代理转发以及本机 API 驱动进程管理。
 
 ### 1.4 模块划分
 
-以下为按职责解耦的目标 Workspace 模块边界；第一阶段（观察与寻址）合并在单 crate `crates/consign` 内实现，随后续阶段演进逐步拆分为独立子 crate：
+本机解析器由 CLI、URL 分派和会话适配器组成，分别位于 `src/main.rs`、`src/resolve.rs` 和 `src/transcript/`。守护进程与 IPC 的设计按以下职责划分模块。
 
 ```text
 consign/
@@ -82,7 +82,7 @@ consign/
 │   ├── consign-core/     # 领域模型、URI 解析、IPC 协议、Policy 协议与状态机定义（纯逻辑无 IO）
 │   ├── consign-store/    # SQLite 存储引擎、Schema 迁移、事件投影、内容寻址 Blob 与提及索引
 │   ├── consign-policy/   # Decision API 策略引擎（Tier 0 内置/TOML/脚本、Tier 1 模型评判、Tier 2 审批）
-│   ├── consign-observe/  # 各 Harness 原生日志（Codex / agy）增量扫描、前缀校验与轮次投影
+│   ├── consign-observe/  # 各 Harness 原生日志增量扫描、前缀校验与轮次投影
 │   ├── consign-mcp/      # Consign MCP stdio 服务端、会话身份绑定与工具调用去重转发
 │   ├── consign-sub/      # 订阅游标分发、批量防抖唤醒、@name 模板/规则/后台 API 消费者
 │   ├── consign-drive/    # API 会话驱动器（Codex app-server / agy headless）、进程组与 Worktree 管理
@@ -99,12 +99,13 @@ consign/
 Consign 中的所有内部实体均采用规范化的 `consign://` 文本 URI 寻址：
 
 ```text
-consign://codex/01a2…                            原生会话端点（Session）
-consign://codex/01a2…/turn/019a…                 会话中的单次轮次（Turn）
-consign://codex/01a2…/span/L118-L131@sha256:…    带行号区间与内容哈希的原始片段（Span）
-consign://stream/issue-812/42                    工作流中的有序记录（Stream Entry）
-consign://msg/M17                                意图消息（Intent Message）
-consign://handle/review                          命名流程入口（对应 @review）
+consign://harness/<harness>/<session>/user_input/<id>  原生会话中以单条用户输入为起点的片段
+consign://codex/01a2…                                  原生会话端点（Session）
+consign://codex/01a2…/turn/019a…                       会话中的单次轮次（Turn）
+consign://codex/01a2…/span/L118-L131@sha256:…          带行号区间与内容哈希的原始片段（Span）
+consign://stream/issue-812/42                          工作流中的有序记录（Stream Entry）
+consign://msg/M17                                      意图消息（Intent Message）
+consign://handle/review                                命名流程入口（对应 @review）
 ```
 
 外部协作锚点在提取时统一规范化为小写标准形式：
@@ -137,6 +138,33 @@ consign://handle/review                          命名流程入口（对应 @re
 
 - **限量解析（`resolve`）**：`resolve(link)` 仅返回目标对象的核心摘要与受控长度的内容预览（如会话返回元数据及最近 20 条轮次链接；轮次返回状态、时间、用量、截断至 4000 字符的输入输出预览，以及对应的单行 `input_span` / `output_span` 链接；片段返回最多 8000 字符的原文及 `pinned / truncated` 标志）。解析意图消息链接时，一并返回当前准入判定预览（见 4.4 节）。
 - **反向索引（`backlinks`）**：观察器与流写入器自动扫描文本中的 `consign://` 链接与外部锚点并写入 `mentions` 表。调用 `backlinks(link, after?)` 按字典序分页（每页 50 条，返回 `next_after` 游标）列出所有提及该目标的轮次、会话或流记录。`mentions` 表完全是派生投影数据，可随时从原生日志与事件账本全量重建。
+
+### 2.4 原生会话输入链接与无状态解析规格（`consign://harness/...`）
+
+`consign resolve` 直接读取本机原生记录，解析 `consign://harness/<harness>/<session_id>/user_input/<id>`。结果从目标用户输入开始，在下一条用户输入前结束。
+
+- **输出结构**：
+  - 默认输出 JSON 包含 `url`、`user_input`、`model_outputs`（该段内可识别的模型文本列表）和 `next_input_url`。
+  - 传入 `--raw` 时返回 `url`、`raw` 和 `next_input_url`，其中 `raw` 包含原始材料、来源路径与读法说明：日志类适配器在 `raw.jsonl` 中保留该段的原始记录行，OpenCode 在 `raw.json` 中保留导出的会话信息与该段消息。
+  - `next_input_url` 指向下一条用户输入链接，可用来顺序读取下一段；尚无下一条输入时为 `null`，结果覆盖本次读取时已有的完整记录。
+
+各 Harness 的 `<session_id>`、`<id>` 生成规则及数据来源如下：
+
+| Harness | 会话 ID（`<session_id>`） | 输入 ID（`<id>`） | 本地数据位置与提取规则 |
+| --- | --- | --- | --- |
+| `codex` | rollout 首行 `session_meta.payload.id` | `item-<原生 ID>`，来自 `item_completed.payload.item.id` 且 item 类型为 `UserMessage`；旧 `user_message` 或缺少可用原生 ID 的记录用 `L<行号>-<SHA-256>` | 从 `$CODEX_HOME`（默认 `~/.codex`）下的 `sessions` 或 `archived_sessions` 读取 `.jsonl` 与 `.jsonl.zst` |
+| `agy` | conversation UUID | `S<step_index>-<SHA-256>`，来自 `USER_EXPLICIT / USER_INPUT` 步骤 | 从 `~/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript_full.jsonl` 读取（部分会话可能缺失该文件或个别步骤） |
+| `dsh` | 首行 `session.id`，即头记录的顶层 `id` | `item-<原生 ID>`，来自 `user/message` 的 `data.id`（仅 `data.source.kind = "user"` 的消息构成输入边界）；缺少可用原生 ID 时用 `L<行号>-<SHA-256>` | 从 `$DSH_HOME`（默认 `~/.dsh`）下的 `sessions/<project>/<session_id>/` 读取当前 V4 generation（`session.v4.jsonl` 或 `session.v4.jsonl.zstd`）；Goal、运行时上下文等注入消息留在原始记录中，可读输出来自 `assistant/message` 文本块 |
+| `pi` | 会话头记录的 `id` | `item-<条目 ID>`，来自用户 `message` 记录的顶层 `id`；缺少可用原生 ID 时用 `L<行号>-<SHA-256>` | 从 `$PI_CODING_AGENT_DIR/sessions/<project>/`（默认 `~/.pi/agent`）读取 `<timestamp>_<session_id>.jsonl`；按文件顺序解析，原始记录保留分支关系 `parentId` |
+| `claude-code` | 主会话 JSONL 的文件名（去掉扩展名） | `item-<消息 UUID>`，来自用户记录的 `uuid`；缺少可用原生 ID 时用 `L<行号>-<SHA-256>` | 从 `$CLAUDE_CONFIG_DIR/projects/<project>/<session_id>.jsonl`（默认 `~/.claude`）读取主会话；工具结果、内部上下文和压缩摘要保留在原始记录中 |
+| `opencode` | 导出的 `info.id` | `item-<消息 ID>`，来自用户消息的 `info.id` | 通过 `PATH` 上的官方 CLI（`opencode export <session_id>` 或 `opencode session export <session_id>`）导出会话；分段以含正常文本或附件的用户消息为边界，合成或被忽略的内容保留在原始导出记录中 |
+
+- **行号与哈希计算规则**：行号从 1 开始；哈希为该行原始 UTF-8 字节去除行尾换行符（`\n`、`\r`）后的 SHA-256 十六进制小写表示。例如计算第 17 行旧式用户消息的输入 ID：
+  ```sh
+  sed -n '17p' "$rollout" |
+    python3 -c 'import hashlib, sys; print("L17-" + hashlib.sha256(sys.stdin.buffer.readline().rstrip(b"\n").rstrip(b"\r")).hexdigest())'
+  ```
+- **失效边界**：无状态链接直接依赖本地原始材料；当原生记录被清理，或使用位置与哈希定位的记录发生变化、移位后，未固定的链接会失效。
 
 ---
 
@@ -193,7 +221,7 @@ consign://handle/review                          命名流程入口（对应 @re
 
 ### 4.1 `@name` 订阅处理器与持久等待
 
-挂载在 `consign://handle/<name>`（简写为 `@name`，如 `@review`）上的订阅处理器与普通端点共享同一套消息收发语义，按实现形态支持三阶段平滑演进：
+挂载在 `consign://handle/<name>`（简写为 `@name`，如 `@review`）上的订阅处理器与普通端点共享同一套消息收发语义，处理器有三种实现形态。
 
 1. **静态模板（`kind = template`）**：将收到的 `intent + refs` 填充进预定义的审查/验证请求模板，投递至操作者待办队列或预设的目标会话。
 2. **确定性规则（`kind = rule`）**：订阅特定工作流事件（如“新代码快照证据入账”），当条件满足时自动调用 `send` 生成下一步意图消息。
@@ -347,7 +375,7 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | **`origin` 服务端强制标注** | 所有消息与轮次的 `origin` 字段一律由服务端根据接入通道与认证身份直接写入，完全忽略客户端请求体中的自报来源 |
 | **API 凭据隔离与子进程环境清洗** | 守护进程用于驱动 API 会话和后台处理器的 API key 仅保存在守护进程内存中，绝不注入被驱动会话的工具执行环境；驱动器派生子进程时主动清理 `GH_TOKEN`、SSH 代理及 `git push` 等外部发布凭据 |
 | **`app-server` 控制通道保护** | Codex `app-server` 优先采用 `0600` 权限的本地 Unix socket 通信；若使用本地 WebSocket 则强制启用 Capability Token，且该 Token 绝不进入工具子进程环境变量 |
-| **独立系统用户演进（后续阶段）** | 生产级高安全部署下，`consign daemon` 以独立系统用户运行，人类特权接口仅对操作者所属的桌面/终端登录会话开放 |
+| **独立系统用户部署** | 生产级高安全部署下，`consign daemon` 以独立系统用户运行，人类特权接口仅对操作者所属的桌面/终端登录会话开放 |
 
 ---
 
@@ -398,22 +426,22 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 
 ## 7. SQLite 数据模型
 
-单机状态全部托管于同一 SQLite 数据库中。其中 `observation_config`、`sessions`、`transcript_lines`、`turns`、`mentions`、`events`、`blobs` 与 `artifacts` 已在 Phase 1（观察与寻址基线）中落地运行；其余表随 Phase 2–5 渐进启用。
+在守护进程的设计中，单机状态托管于同一 SQLite 数据库。
 
-### 7.1 观察、寻址与产物基线表（Phase 1 已启用，随后续阶段扩展字段）
+### 7.1 观察、寻址与产物
 
 | 表名 | 核心字段与约束 | 职责说明 |
 | --- | --- | --- |
 | `observation_config` | `singleton (PK=1), source_root` | 确保每个状态目录唯一绑定一个原生会话观察根目录 |
-| `sessions` | `id (PK), node_id, harness, native_id (UNIQUE), mode, source_path, transcript_cursor, last_line, prefix_hash, active_turn, cli_version, cwd, github_repo, device, inode, source_size, source_stamp`（Phase 2+ 扩展：`parent_session_id, stream_id, worktree_id, lease_owner, lease_until`） | 原生会话元数据与增量观察游标：`mode` 区分 `observed`（订阅）与 `driven`（API 驱动）；`prefix_hash` 校验 JSONL 前缀是否被改写；租约字段仅用于 `driven` 会话 |
+| `sessions` | `id (PK), node_id, harness, native_id (UNIQUE), mode, source_path, transcript_cursor, last_line, prefix_hash, active_turn, cli_version, cwd, github_repo, device, inode, source_size, source_stamp, parent_session_id, stream_id, worktree_id, lease_owner, lease_until` | 原生会话元数据与增量观察游标：`mode` 区分 `observed`（订阅）与 `driven`（API 驱动）；`prefix_hash` 校验 JSONL 前缀是否被改写；租约字段仅用于 `driven` 会话 |
 | `transcript_lines` | `session_id, line, raw (BLOB)`，`PK (session_id, line) WITHOUT ROWID` | 按 1-based 行号保存已导入的原始 JSONL 字节，支撑未固定片段的实时读取与 SHA-256 校验 |
-| `turns` | `session_id, native_turn_id, origin, first_line, last_line, started_at, ended_at, status, raw_input, input_line, raw_output, output_line, usage_json`（Phase 2+ 扩展：`responds_to_turn_id, delivered_message_id, attempt_id, resolved_context_json, decision_version, exit_detail, rate_limit_json`），`PK (session_id, native_turn_id) WITHOUT ROWID` | 统一到轮次粒度的结构化记录：`origin` 为 `operator` 或 `driver`；`input_line / output_line` 指向首条输入与最终输出所在行以生成单行 Span 链接；唯一复合主键保证实时入账与观察补录幂等合并 |
+| `turns` | `session_id, native_turn_id, origin, first_line, last_line, started_at, ended_at, status, raw_input, input_line, raw_output, output_line, usage_json, responds_to_turn_id, delivered_message_id, attempt_id, resolved_context_json, decision_version, exit_detail, rate_limit_json`，`PK (session_id, native_turn_id) WITHOUT ROWID` | 统一到轮次粒度的结构化记录：`origin` 为 `operator` 或 `driver`；`input_line / output_line` 指向首条输入与最终输出所在行以生成单行 Span 链接；唯一复合主键保证实时入账与观察补录幂等合并 |
 | `mentions` | `session_id, source, target, target_kind`，`PK (source, target) WITHOUT ROWID` | 双向提及与反向索引（`target_kind` 区分 `consign` 与 `github` 等），纯派生投影数据，可随时重建 |
 | `blobs` | `sha256 (PK), content (BLOB)`（可扩展 `size, created_at`） | 按 SHA-256 去重的本地不可变内容存储（保存已固定的 `transcript_span` 原文与小型仓库外文件） |
-| `artifacts` | `id (PK), kind, node_id, path, version (FK → blobs.sha256), size, created_at`（可扩展 `repo, git_ref`） | 不可变产物引用元数据（见 2.2 节），Phase 1 中 `id` 为被固定的片段链接、`kind = transcript_span` |
-| `events` | `seq (PK), subject, type, ts`（Phase 2+ 扩展：`stream, kind, caller, payload_json`） | 只追加（Append-only）的账本事实源；所有消息编辑、驳回与策略改写均在此保留原稿与变更载荷 |
+| `artifacts` | `id (PK), kind, node_id, path, version (FK → blobs.sha256), size, created_at`（可扩展 `repo, git_ref`） | 不可变产物引用元数据（见 2.2 节）。固定会话片段时，`id` 为片段链接，`kind = transcript_span` |
+| `events` | `seq (PK), subject, type, ts, stream, kind, caller, payload_json` | 只追加（Append-only）的账本事实源；所有消息编辑、驳回与策略改写均在此保留原稿与变更载荷 |
 
-### 7.2 IPC 协作、策略与驱动扩展表（Phase 2+ 启用）
+### 7.2 IPC 协作、策略与驱动
 
 | 表名 | 核心字段与约束 | 职责说明 |
 | --- | --- | --- |
@@ -459,20 +487,7 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 
 ---
 
-## 9. 实施路线图
-
-| 阶段 | 核心交付物 | 验收标准 |
-| --- | --- | --- |
-| **Phase 1：观察与寻址（已完成基线）** | Rust 单二进制守护进程、双通道 Socket（`query.sock` / `operator.sock`）、SQLite WAL 账本、Codex 原生日志增量观察与前缀校验、轮次提取、统一 `consign://` 链接、提及与 `backlinks` 索引、`span` 生成与 `pin` 不可变固定、Consign MCP 只读工具（`resolve` / `backlinks` / `self`） | 导入两条独立排查会话：粘贴的片段链接能精确回到原文；改写原文件后已 `pin` 的片段依然可解析，未固定片段准确报告内容变化；从任一 GitHub Issue 锚点能反查到所有提及会话；Codex 会话内模型可直接调用 MCP 解析链接 |
-| **Phase 2：IPC 消息、工作流与乐观准入** | `streams` / `messages` / `decisions` / `evidence` / `tool_calls` 表、MCP 写入工具（`send` / `post` / `use_message` / `record_evidence` / `inbox`）、`git_snapshot` 隐藏引用快照、人工输入投递标记识别、决定集版本与乐观并发准入、介入原稿留痕、血缘冲突检查、agy 原生日志观察与 MCP 接入 | 一条意图消息从提议、编辑确认、送达到回复完整入账；在消息排队期间新增一条非收窄型决定后，`resolve` 预览可见差异，调用 `use_message` 时准确拦截并退回 `Held` |
-| **Phase 3：命名流程与后台订阅处理器** | `handlers` / `subscriptions` 表、`@name` 模板与规则脚本处理器、后台 API 消费者（DeepSeek）、批量防抖唤醒、单次唤醒短期凭据与 `waiting_on_json` 持久等待 | 向 `@review` 发送意图触发完整分流；后台 API 消费者发出下游消息并进入持久等待后重启 daemon，下游结果入账时仍能准确唤醒原订阅者继续执行 |
-| **Phase 4：API 会话驱动与崩溃恢复** | `attempts` / `worktrees` 表、Codex `app-server` 与 agy `headless` 驱动器、可控故障注入测试驱动、轮次入账与四分支崩溃恢复、操作者接管与幂等归还、单流预算守卫 | 自动唤醒 API 会话并接回结构化结果；通过故障注入分别验证“启动响应丢失”、“原生已完成但未入账”、“重复完成上报”三种恢复路径；验证操作者接管后归还不产生重复轮次记录 |
-| **Phase 5：策略引擎、Hook 拦截与外部动作** | Decision API（Tier 0/1/2）、`approvals` / `locks` / `policy_audit` 表、Codex 与 agy `PreToolUse` Hook 接入、输出关口 diff 核验、排他资源锁、外部系统副作用三阶段执行器 | 越界命令与血缘冲突在 Hook / 准入处被确定性拦截；高危动作与外部评论生成审批单进入操作者待办；重启后外部动作不重复执行 |
-| **Phase 6：多机协同** | 节点级 `consign worker`、跨节点 `consign://` 链接路由与解析、`git_snapshot` 隐藏引用跨机 fetch 与 `blob` 按需物化、远程会话接管 | 分布在不同开发机上的会话可无缝互相引用片段与快照并接力执行，所有产物来源节点可追溯 |
-
----
-
-## 10. 风险与对策
+## 9. 风险与对策
 
 | 潜在风险 | 架构对策 |
 | --- | --- |
@@ -490,7 +505,7 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 
 ---
 
-## 11. 待决工程问题
+## 10. 待决工程问题
 
 1. **各 Harness 下 MCP 进程的会话身份传递**：逐一实测各 Harness 注册 MCP Server 的启动生命周期（全局单例 vs. 按会话拉起），确认 MCP 进程能否直接继承 `CODEX_THREAD_ID` 或 `ANTIGRAVITY_CONVERSATION_ID`，以及原生日志中记录的 MCP 调用格式在何种粒度上支撑事后精确归属。
 2. **沙箱内 MCP 连通性与特权 Socket 隔离**：在 Linux 与 macOS 上分别实测，当 Harness 开启严格沙箱（`workspace-write` + 禁用网络）时，工具进程如何可靠连接 `query.sock`，同时确保 `operator.sock` 与特权凭据对沙箱内进程绝对不可达。
