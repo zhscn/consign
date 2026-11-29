@@ -1,0 +1,115 @@
+use std::{
+    fs::File,
+    io::{BufReader, Seek},
+    process::Command,
+};
+
+use super::{
+    Context, ResolvedUserInput, Result, TranscriptAdapter, UserInputAddress, Value, ensure,
+    valid_component,
+};
+
+pub(super) struct OpenCode;
+
+impl TranscriptAdapter for OpenCode {
+    fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedUserInput> {
+        let (mut file, mut command) = opencode_export(&["export"], &address.session_id)?;
+        if !command.status.success() {
+            (file, command) = opencode_export(&["session", "export"], &address.session_id)?;
+        }
+        ensure!(
+            command.status.success(),
+            "OpenCode export failed: {}",
+            String::from_utf8_lossy(&command.stderr).trim()
+        );
+        file.rewind()?;
+        let export: Value = serde_json::from_reader(BufReader::new(file))
+            .context("invalid OpenCode session export")?;
+        ensure!(
+            export["info"]["id"] == address.session_id,
+            "OpenCode export does not match session {}",
+            address.session_id
+        );
+        let messages = export["messages"]
+            .as_array()
+            .context("OpenCode export has no messages array")?;
+        let mut start = None;
+        let mut end = messages.len();
+        let mut next_input_url = None;
+        for (index, message) in messages.iter().enumerate() {
+            if message["info"]["role"] != "user"
+                || !opencode_parts(message).any(|part| {
+                    matches!(part["type"].as_str(), Some("text" | "file"))
+                        && part["synthetic"] != true
+                        && part["ignored"] != true
+                })
+            {
+                continue;
+            }
+            let native_id = message["info"]["id"]
+                .as_str()
+                .filter(|id| id.len() <= 195 && valid_component(id))
+                .context("OpenCode user message has no usable ID")?;
+            let id = format!("item-{native_id}");
+            if start.is_some() {
+                end = index;
+                next_input_url = Some(address.input_url(&id));
+                break;
+            }
+            if id == address.input_id {
+                start = Some(index);
+            }
+        }
+        let start = start.context("OpenCode user input not found")?;
+        let url = address.input_url(&address.input_id);
+        if include_raw {
+            return Ok(ResolvedUserInput::Raw {
+                url,
+                next_input_url,
+                raw: serde_json::json!({
+                    "source": format!("OpenCode session export {}", address.session_id),
+                    "format": "opencode-session-export-json",
+                    "writer_version": null,
+                    "reading_hint": "messages contains the selected range in export order. Each record has info (including id and role) and parts (including text, reasoning and tool calls).",
+                    "json": { "info": export["info"], "messages": messages[start..end] },
+                }),
+            });
+        }
+        let text = |message: &Value| {
+            opencode_parts(message)
+                .filter(|part| {
+                    part["type"] == "text" && part["synthetic"] != true && part["ignored"] != true
+                })
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Ok(ResolvedUserInput::Text {
+            url,
+            next_input_url,
+            user_input: text(&messages[start]),
+            model_outputs: messages[start + 1..end]
+                .iter()
+                .filter(|message| message["info"]["role"] == "assistant")
+                .map(text)
+                .filter(|text| !text.is_empty())
+                .collect(),
+        })
+    }
+}
+
+fn opencode_export(args: &[&str], session: &str) -> Result<(File, std::process::Output)> {
+    let file = tempfile::tempfile().context("create temporary OpenCode export file")?;
+    // OpenCode 1.19 can truncate large exports when stdout is a pipe.
+    let output = Command::new("opencode")
+        .args(args)
+        .args([session, "--pure"])
+        .stdout(file.try_clone()?)
+        .output()
+        .context("run opencode from PATH")?;
+    Ok((file, output))
+}
+
+fn opencode_parts(message: &Value) -> impl Iterator<Item = &Value> {
+    message["parts"].as_array().into_iter().flatten()
+}
