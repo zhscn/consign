@@ -1,20 +1,21 @@
 use std::{
     cmp::Reverse,
     collections::HashSet,
-    fs::File,
-    io::{BufRead, BufReader, Read},
+    fs::{File, Metadata},
+    io::{BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use super::{
-    ResolvedTranscript, THREAD_LIST_LIMIT, ThreadSummary, TranscriptAdapter, UserInputAddress,
-    valid_component,
+    InputVisitor, ResolvedTranscript, THREAD_LIST_LIMIT, ThreadSummary, TranscriptAdapter,
+    UserInputAddress, valid_component,
 };
 
 pub(super) trait JsonlAdapter {
@@ -24,7 +25,13 @@ pub(super) trait JsonlAdapter {
     fn source_path(&self, session_id: &str) -> Result<PathBuf>;
 
     fn open_reader(&self, path: &Path) -> Result<Box<dyn BufRead>> {
-        open_plain_jsonl(path)
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let size = file.metadata()?.len();
+        jsonl_reader(file.take(size), self.is_compressed(path))
+    }
+
+    fn is_compressed(&self, _path: &Path) -> bool {
+        false
     }
 
     fn user_input(&self, record: &Value, line: u64, raw: &str) -> Result<Option<(String, String)>>;
@@ -49,19 +56,24 @@ impl<T: JsonlAdapter> TranscriptAdapter for T {
         let reader = self.open_reader(&path)?;
         read_input_section(self, address, path, reader, include_raw)
     }
+    fn scan_inputs(
+        &self,
+        address: &UserInputAddress,
+        checkpoint: Option<&str>,
+        visit: &mut InputVisitor<'_>,
+    ) -> Result<Option<String>> {
+        scan_jsonl(self, address, checkpoint, visit)
+    }
 }
 
-pub(super) fn open_plain_jsonl(path: &Path) -> Result<Box<dyn BufRead>> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let size = file.metadata()?.len();
-    Ok(Box::new(BufReader::new(file.take(size))))
-}
-
-pub(super) fn open_zstd_jsonl(path: &Path) -> Result<Box<dyn BufRead>> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    Ok(Box::new(BufReader::new(zstd::stream::read::Decoder::new(
-        file,
-    )?)))
+fn jsonl_reader<'a>(reader: impl Read + 'a, compressed: bool) -> Result<Box<dyn BufRead + 'a>> {
+    if compressed {
+        Ok(Box::new(BufReader::new(zstd::stream::read::Decoder::new(
+            reader,
+        )?)))
+    } else {
+        Ok(Box::new(BufReader::new(reader)))
+    }
 }
 
 fn read_input_section<A: JsonlAdapter>(
@@ -254,4 +266,105 @@ pub(super) fn recent_file_threads(
         }
     }
     Ok(threads)
+}
+
+const CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+struct Checkpoint {
+    version: u32,
+    offset: u64,
+    line: u64,
+    digest: [u8; 32],
+}
+
+fn scan_jsonl(
+    adapter: &impl JsonlAdapter,
+    address: &UserInputAddress,
+    checkpoint: Option<&str>,
+    visit: &mut InputVisitor<'_>,
+) -> Result<Option<String>> {
+    let path = adapter.source_path(&address.session_id)?;
+    let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let before = file.metadata()?;
+    let compressed = adapter.is_compressed(&path);
+    let mut digest = Sha256::new();
+    let (mut offset, mut line) = (0, 0);
+
+    // Plain logs can resume after verifying already processed bytes.
+    if !compressed
+        && let Some(prior) =
+            checkpoint.and_then(|value| serde_json::from_str::<Checkpoint>(value).ok())
+        && prior.version == CHECKPOINT_VERSION
+        && (1..=before.len()).contains(&prior.offset)
+    {
+        let mut remaining = prior.offset;
+        let mut bytes = [0; 64 * 1024];
+        while remaining > 0 {
+            let limit = remaining.min(bytes.len() as u64) as usize;
+            let read = file.read(&mut bytes[..limit])?;
+            ensure!(read > 0, "log truncated during prefix verification");
+            digest.update(&bytes[..read]);
+            remaining -= read as u64;
+        }
+        if digest.clone().finalize().as_slice() == prior.digest {
+            (offset, line) = (prior.offset, prior.line);
+        } else {
+            file.rewind()?;
+            digest = Sha256::new();
+        }
+    }
+
+    {
+        let mut reader = jsonl_reader((&mut file).take(before.len() - offset), compressed)?;
+        let mut raw = String::new();
+        while reader.read_line(&mut raw)? != 0 && raw.ends_with('\n') {
+            line += 1;
+            let record: Value = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON at {}:{line}", path.display()))?;
+            if line == 1 {
+                adapter.header(&address.session_id, &record)?;
+            }
+            if let Some((id, text)) = adapter.user_input(&record, line, &raw)? {
+                visit(address.input_url(&id), &text)?;
+            }
+            if !compressed {
+                digest.update(raw.as_bytes());
+                offset += raw.len() as u64;
+            }
+            raw.clear();
+        }
+    }
+    ensure!(line > 0, "log has no complete record");
+    ensure!(
+        same_snapshot(&before, &file.metadata()?)? && same_snapshot(&before, &path.metadata()?)?,
+        "log changed during scan; retry"
+    );
+
+    if compressed {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&Checkpoint {
+        version: CHECKPOINT_VERSION,
+        offset,
+        line,
+        digest: digest.finalize().into(),
+    })?))
+}
+
+fn same_snapshot(before: &Metadata, after: &Metadata) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(before.len() == after.len() && before.modified()? == after.modified()?)
 }

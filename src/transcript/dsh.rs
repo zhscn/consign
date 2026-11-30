@@ -1,11 +1,9 @@
-use std::io::BufRead;
-
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::jsonl::{
-    JsonlAdapter, first_record, jsonl_material, line_fingerprint, open_plain_jsonl,
-    open_zstd_jsonl, recent_file_threads, session_files,
+    JsonlAdapter, first_record, jsonl_material, line_fingerprint, recent_file_threads,
+    session_files,
 };
 use super::{
     Context, Result, ThreadSummary, Value, config_root, ensure, text_parts, valid_component,
@@ -54,12 +52,8 @@ impl JsonlAdapter for Dsh {
         )
     }
 
-    fn open_reader(&self, path: &Path) -> Result<Box<dyn BufRead>> {
-        if path.extension().is_some_and(|ext| ext == "zstd") {
-            open_zstd_jsonl(path)
-        } else {
-            open_plain_jsonl(path)
-        }
+    fn is_compressed(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|ext| ext == "zstd")
     }
 
     fn user_input(&self, record: &Value, line: u64, raw: &str) -> Result<Option<(String, String)>> {

@@ -90,3 +90,14 @@ consign self --harness pi --session-id '<session_id>'
 
 - `<session_id>` 为各 Harness 的原生会话 ID；
 - `<id>` 优先使用用户消息的原生条目 ID（`item-<原生 ID>`）；原生记录无条目 ID 时，使用步骤或行号加内容哈希（`S<step_index>-<SHA-256>` 或 `L<行号>-<SHA-256>`）定位。
+
+### 查询反向引用
+
+对受支持的 Harness Thread 执行 `index`，Consign 会从完整用户输入中提取指向其他输入的链接并更新本地索引。同一输入反复引用同一链接时，只记录一次。普通 JSONL 在校验前缀后续扫。压缩归档和 OpenCode 导出每次重新扫描。
+
+```sh
+consign index 'consign://harness/codex/<source_session>/user_input'
+consign backlinks 'consign://harness/<harness>/<target_session>/user_input/<id>'
+```
+
+结果的 `sources` 包含引用该目标的原生输入链接。若返回 `next_after`，用 `--after <next_after>` 继续读取。原生历史被裁剪后，索引仍保留已观察到的引用，其来源链接可能已无法打开。

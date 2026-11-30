@@ -13,10 +13,16 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
-struct UserInputAddress {
+pub(crate) struct UserInputAddress {
     harness: String,
     session_id: String,
     input_id: Option<String>,
+}
+
+impl UserInputAddress {
+    pub(crate) fn thread_key(&self) -> (&str, &str) {
+        (&self.harness, &self.session_id)
+    }
 }
 
 #[derive(Serialize)]
@@ -207,7 +213,44 @@ pub(crate) fn session_inputs(harness: &str, session_id: &str) -> Result<Resolved
     adapter.resolve(&address, false)
 }
 
+type InputVisitor<'a> = dyn FnMut(String, &str) -> Result<()> + 'a;
+
 trait TranscriptAdapter {
     fn recent_threads(&self) -> Result<Vec<ThreadSummary>>;
     fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedTranscript>;
+    fn scan_inputs(
+        &self,
+        address: &UserInputAddress,
+        checkpoint: Option<&str>,
+        visit: &mut InputVisitor<'_>,
+    ) -> Result<Option<String>>;
+}
+
+pub(crate) fn parse_input_link(raw: &str, url: &Url, single: bool) -> Result<UserInputAddress> {
+    let address = UserInputAddress::parse(raw, url)?;
+    ensure!(
+        address.input_id.is_some() == single,
+        "expected {}",
+        if single {
+            "a user input URL"
+        } else {
+            "a user input collection URL"
+        }
+    );
+    ensure!(
+        adapter_for(&address.harness).is_some(),
+        "unsupported harness: {}",
+        address.harness
+    );
+    Ok(address)
+}
+
+pub(crate) fn scan_inputs(
+    address: &UserInputAddress,
+    checkpoint: Option<&str>,
+    mut visit: impl FnMut(String, &str) -> Result<()>,
+) -> Result<Option<String>> {
+    let adapter = adapter_for(&address.harness)
+        .with_context(|| format!("unsupported harness: {}", address.harness))?;
+    adapter.scan_inputs(address, checkpoint, &mut visit)
 }

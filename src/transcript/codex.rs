@@ -1,12 +1,8 @@
-use std::{
-    io::BufRead,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::jsonl::{
-    JsonlAdapter, first_record, jsonl_material, line_fingerprint, open_plain_jsonl,
-    open_zstd_jsonl, recent_file_threads,
+    JsonlAdapter, first_record, jsonl_material, line_fingerprint, recent_file_threads,
 };
 use super::{
     Context, Result, ThreadSummary, Value, bail, config_root, ensure, text_parts, valid_component,
@@ -61,12 +57,8 @@ impl JsonlAdapter for Codex {
         codex_source(&config_root("CODEX_HOME", ".codex")?, session_id)
     }
 
-    fn open_reader(&self, path: &Path) -> Result<Box<dyn BufRead>> {
-        if path.extension().is_some_and(|ext| ext == "zst") {
-            open_zstd_jsonl(path)
-        } else {
-            open_plain_jsonl(path)
-        }
+    fn is_compressed(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|ext| ext == "zst")
     }
 
     fn user_input(&self, record: &Value, line: u64, raw: &str) -> Result<Option<(String, String)>> {

@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    Context, ResolvedTranscript, Result, THREAD_LIST_LIMIT, ThreadSummary, TranscriptAdapter,
-    UserInputAddress, Value, ensure, valid_component,
+    Context, InputVisitor, ResolvedTranscript, Result, THREAD_LIST_LIMIT, ThreadSummary,
+    TranscriptAdapter, UserInputAddress, Value, ensure, valid_component,
 };
 
 pub(super) struct OpenCode;
@@ -66,61 +66,23 @@ impl TranscriptAdapter for OpenCode {
     }
 
     fn resolve(&self, address: &UserInputAddress, include_raw: bool) -> Result<ResolvedTranscript> {
-        let (mut file, mut command) = opencode_export(&["export"], &address.session_id)?;
-        if !command.status.success() {
-            (file, command) = opencode_export(&["session", "export"], &address.session_id)?;
-        }
-        ensure!(
-            command.status.success(),
-            "OpenCode export failed: {}",
-            String::from_utf8_lossy(&command.stderr).trim()
-        );
-        file.rewind()?;
-        let export: Value = serde_json::from_reader(BufReader::new(file))
-            .context("invalid OpenCode session export")?;
-        ensure!(
-            export["info"]["id"] == address.session_id,
-            "OpenCode export does not match session {}",
-            address.session_id
-        );
-        let messages = export["messages"]
-            .as_array()
-            .context("OpenCode export has no messages array")?;
-        let text = |message: &Value| {
-            opencode_parts(message)
-                .filter(|part| {
-                    part["type"] == "text" && part["synthetic"] != true && part["ignored"] != true
-                })
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let export = read_export(&address.session_id)?;
+        let messages = export_messages(&export)?;
         let mut inputs = Vec::new();
         let mut start = None;
         let mut end = messages.len();
         let mut next_input_url = None;
         for (index, message) in messages.iter().enumerate() {
-            if message["info"]["role"] != "user"
-                || !opencode_parts(message).any(|part| {
-                    matches!(part["type"].as_str(), Some("text" | "file"))
-                        && part["synthetic"] != true
-                        && part["ignored"] != true
-                })
-            {
+            let Some(id) = user_input_id(message)? else {
                 continue;
-            }
-            let native_id = message["info"]["id"]
-                .as_str()
-                .filter(|id| id.len() <= 195 && valid_component(id))
-                .context("OpenCode user message has no usable ID")?;
-            let id = format!("item-{native_id}");
+            };
             if start.is_some() {
                 end = index;
                 next_input_url = Some(address.input_url(&id));
                 break;
             }
             match address.input_id.as_deref() {
-                None => inputs.push(address.input_summary(&id, &text(message))),
+                None => inputs.push(address.input_summary(&id, &message_text(message))),
                 Some(input_id) if id == input_id => start = Some(index),
                 Some(_) => {}
             }
@@ -149,15 +111,85 @@ impl TranscriptAdapter for OpenCode {
         Ok(ResolvedTranscript::Text {
             url,
             next_input_url,
-            user_input: text(&messages[start]),
+            user_input: message_text(&messages[start]),
             model_outputs: messages[start + 1..end]
                 .iter()
                 .filter(|message| message["info"]["role"] == "assistant")
-                .map(text)
+                .map(message_text)
                 .filter(|text| !text.is_empty())
                 .collect(),
         })
     }
+
+    fn scan_inputs(
+        &self,
+        address: &UserInputAddress,
+        _checkpoint: Option<&str>,
+        visit: &mut InputVisitor<'_>,
+    ) -> Result<Option<String>> {
+        let export = read_export(&address.session_id)?;
+        for message in export_messages(&export)? {
+            if let Some(id) = user_input_id(message)? {
+                visit(address.input_url(&id), &message_text(message))?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn read_export(session_id: &str) -> Result<Value> {
+    let (mut file, mut command) = opencode_export(&["export"], session_id)?;
+    if !command.status.success() {
+        (file, command) = opencode_export(&["session", "export"], session_id)?;
+    }
+    ensure!(
+        command.status.success(),
+        "OpenCode export failed: {}",
+        String::from_utf8_lossy(&command.stderr).trim()
+    );
+    file.rewind()?;
+    let export: Value =
+        serde_json::from_reader(BufReader::new(file)).context("invalid OpenCode session export")?;
+    ensure!(
+        export["info"]["id"] == session_id,
+        "OpenCode export does not match session {}",
+        session_id
+    );
+    Ok(export)
+}
+
+fn export_messages(export: &Value) -> Result<&[Value]> {
+    export["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .context("OpenCode export has no messages array")
+}
+
+fn user_input_id(message: &Value) -> Result<Option<String>> {
+    if message["info"]["role"] != "user"
+        || !opencode_parts(message).any(|part| {
+            matches!(part["type"].as_str(), Some("text" | "file"))
+                && part["synthetic"] != true
+                && part["ignored"] != true
+        })
+    {
+        return Ok(None);
+    }
+    let native_id = message["info"]["id"]
+        .as_str()
+        .filter(|id| id.len() <= 195 && valid_component(id))
+        .context("OpenCode user message has no usable ID")?;
+    Ok(Some(format!("item-{native_id}")))
+}
+
+fn message_text(message: &Value) -> String {
+    opencode_parts(message)
+        .filter(|part| {
+            part["type"] == "text" && part["synthetic"] != true && part["ignored"] != true
+        })
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn opencode_export(args: &[&str], session: &str) -> Result<(File, std::process::Output)> {

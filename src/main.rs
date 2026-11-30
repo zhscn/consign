@@ -1,3 +1,4 @@
+mod backlinks;
 mod current;
 mod resolve;
 mod state;
@@ -16,6 +17,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Refresh backlinks from a native thread.
+    Index { url: String },
+    /// List user inputs that link to an input.
+    Backlinks {
+        url: String,
+        /// Continue after this source input URL.
+        #[arg(long)]
+        after: Option<String>,
+    },
     /// Resolve a conversation link.
     Resolve {
         url: String,
@@ -40,6 +50,8 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Index { url } => backlinks::refresh(&url),
+        Command::Backlinks { url, after } => print_json(&backlinks::query(&url, after.as_deref())?),
         Command::Resolve { url, raw } => print_json(&resolve::resolve(&url, raw)?),
         Command::SelfSession {
             harness,

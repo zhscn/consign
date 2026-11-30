@@ -139,6 +139,26 @@ fn migrate(connection: &mut Connection) -> Result<()> {
                      PRIMARY KEY (harness, session_id)
                  ) WITHOUT ROWID",
             )?;
+            transaction.execute_batch(
+                "CREATE TABLE indexed_threads (
+                     harness TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     revision INTEGER NOT NULL,
+                     checkpoint TEXT,
+                     PRIMARY KEY (harness, session_id)
+                 ) WITHOUT ROWID;
+                 CREATE TABLE thread_mentions (
+                     target_url TEXT NOT NULL,
+                     source_input_url TEXT NOT NULL,
+                     source_harness TEXT NOT NULL,
+                     source_session_id TEXT NOT NULL,
+                     PRIMARY KEY (target_url, source_input_url),
+                     FOREIGN KEY (source_harness, source_session_id)
+                         REFERENCES indexed_threads (harness, session_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX thread_mentions_by_source
+                     ON thread_mentions (source_harness, source_session_id, source_input_url);",
+            )?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
