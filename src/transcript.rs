@@ -53,7 +53,7 @@ pub struct ThreadSummary {
 
 #[derive(Serialize)]
 pub struct UserInputSummary {
-    url: String,
+    pub(crate) url: String,
     preview: String,
 }
 
@@ -193,6 +193,18 @@ fn adapter_for(name: &str) -> Option<&'static dyn TranscriptAdapter> {
         "pi" => Some(&pi::Pi),
         _ => None,
     }
+}
+
+pub(crate) fn session_inputs(harness: &str, session_id: &str) -> Result<ResolvedTranscript> {
+    let adapter =
+        adapter_for(harness).with_context(|| format!("unsupported harness: {harness}"))?;
+    ensure!(valid_component(session_id), "invalid session ID");
+    let address = UserInputAddress {
+        harness: harness.into(),
+        session_id: session_id.into(),
+        input_id: None,
+    };
+    adapter.resolve(&address, false)
 }
 
 trait TranscriptAdapter {

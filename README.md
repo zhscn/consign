@@ -45,6 +45,27 @@ cargo build --locked
 ./target/debug/consign resolve --raw 'consign://harness/<harness>/<session_id>/user_input/<id>'
 ```
 
+### 获取当前会话的输入链接
+
+在工具进程内，`consign self` 根据 Harness 提供的会话 ID 输出最近一条已落盘用户输入的 URL。用 `--recent <数量>` 可按会话顺序读取最近几条输入及其预览。模型代为查询时，查询请求本身可能已落盘，可以从列表中选择要引用的原话。
+
+| Harness | 原生会话环境变量 |
+| --- | --- |
+| `agy` | `ANTIGRAVITY_CONVERSATION_ID` |
+| `claude-code` | `CLAUDE_CODE_SESSION_ID` |
+| `codex` | `CODEX_THREAD_ID` |
+| `dsh` | `DSH_SESSION_ID` |
+| `opencode` | `OPENCODE_SESSION_ID` |
+| `pi` | `PI_SESSION_ID` |
+
+```sh
+consign self
+consign self --recent 3
+consign self --harness pi --session-id '<session_id>'
+```
+
+环境变量是否存在取决于 Harness 的版本和启动工具进程的方式。如果没有会话变量，或同时存在多个 Harness 的会话变量，可用成对的 `--harness` 和 `--session-id` 显式指定。
+
 ### 支持的 Harness
 
 | Harness | 数据来源 | 环境变量 / 默认位置 |

@@ -1,3 +1,4 @@
+mod current;
 mod resolve;
 mod transcript;
 
@@ -21,14 +22,36 @@ enum Command {
         #[arg(long)]
         raw: bool,
     },
+    /// Get user input links for the current session.
+    #[command(name = "self")]
+    SelfSession {
+        /// Native harness name.
+        #[arg(long, requires = "session_id")]
+        harness: Option<String>,
+        /// Native session ID.
+        #[arg(long, requires = "harness")]
+        session_id: Option<String>,
+        /// List this many recent inputs as JSON.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        recent: Option<u16>,
+    },
 }
 
 fn main() -> Result<()> {
-    let Cli {
-        command: Command::Resolve { url, raw },
-    } = Cli::parse();
-    let result = resolve::resolve(&url, raw)?;
-    serde_json::to_writer_pretty(io::stdout().lock(), &result)?;
-    println!();
+    match Cli::parse().command {
+        Command::Resolve { url, raw } => print_json(&resolve::resolve(&url, raw)?),
+        Command::SelfSession {
+            harness,
+            session_id,
+            recent,
+        } => current::run(harness.zip(session_id), recent),
+    }
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, value)?;
+    writeln!(stdout)?;
     Ok(())
 }
