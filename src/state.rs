@@ -5,6 +5,8 @@ use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::transcript::ThreadSummary;
+
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"CNSG");
 const SCHEMA_VERSION: i32 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,10 +35,40 @@ fn absolute_env_path(variable: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-#[allow(dead_code, reason = "entry point for state-backed commands")]
 pub(crate) fn open_local() -> Result<Connection> {
     let database = database_path()?;
     open(&database).with_context(|| format!("open Consign state at {}", database.display()))
+}
+
+pub(crate) fn record_native_threads(
+    connection: &mut Connection,
+    harness: &str,
+    threads: &[ThreadSummary],
+    observed_at_ms: i64,
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut upsert = transaction.prepare(
+            "INSERT INTO native_threads (harness, session_id, cwd, modified_at_ms, last_seen_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (harness, session_id) DO UPDATE SET
+                 cwd = excluded.cwd,
+                 modified_at_ms = excluded.modified_at_ms,
+                 last_seen_at_ms = excluded.last_seen_at_ms
+             WHERE excluded.last_seen_at_ms >= native_threads.last_seen_at_ms",
+        )?;
+        for thread in threads {
+            upsert.execute(rusqlite::params![
+                harness,
+                thread.session_id,
+                thread.cwd,
+                i64::try_from(thread.modified_at_ms)?,
+                observed_at_ms,
+            ])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 fn open(database: &Path) -> Result<Connection> {
@@ -97,6 +129,16 @@ fn migrate(connection: &mut Connection) -> Result<()> {
                 |row| row.get(0),
             )?;
             ensure!(!has_schema, "database is not a Consign state database");
+            transaction.execute_batch(
+                "CREATE TABLE native_threads (
+                     harness TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     cwd TEXT,
+                     modified_at_ms INTEGER NOT NULL,
+                     last_seen_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (harness, session_id)
+                 ) WITHOUT ROWID",
+            )?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -121,6 +163,9 @@ mod tests {
         let connection = open(&database)?;
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         assert_eq!(version, SCHEMA_VERSION);
+        let thread_count: i64 =
+            connection.query_row("SELECT count(*) FROM native_threads", [], |row| row.get(0))?;
+        assert_eq!(thread_count, 0);
         Ok(())
     }
 }

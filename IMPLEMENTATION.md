@@ -432,7 +432,9 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 
 在守护进程的设计中，单机状态托管于同一 SQLite 数据库。
 
-状态功能在打开数据库时自动创建或迁移它。在 Unix 上，Consign 以 `0700` 创建状态目录，并在打开数据库前检查目录权限。数据库启用 WAL，每个状态连接启用外键约束。Consign 使用 SQLite 的 `application_id` 识别自己的数据库，用 `user_version` 跟踪 schema 版本。初始化与版本检查在同一写事务内完成，避免两个进程同时推进版本。版本 1 只登记数据库身份和版本，业务表随使用它们的功能迁移引入。
+状态功能在打开数据库时自动创建或迁移它。在 Unix 上，Consign 以 `0700` 创建状态目录，并在打开数据库前检查目录权限。数据库启用 WAL，每个状态连接启用外键约束。Consign 使用 SQLite 的 `application_id` 识别自己的数据库，用 `user_version` 跟踪 schema 版本。初始化与版本检查在同一写事务内完成，避免两个进程同时推进版本。
+
+`native_threads` 按 `(harness, session_id)` 记录发现过的原生 Thread，保存可选的 `cwd`、来源修改时间 `modified_at_ms` 和最新一次成功发现的扫描开始时间 `last_seen_at_ms`。两个时间字段均为 Unix 毫秒。发现命令从 Harness 读取最近的 Thread，在一次事务中更新返回的条目。未出现在结果中的条目继续保留，因为发现列表有数量上限。会话正文由 Harness 保管，输入链接仍由适配器直接解析。
 
 ### 7.1 观察、寻址与产物
 

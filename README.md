@@ -28,7 +28,7 @@ Consign 将协作轨迹与通信机制从单个会话的上下文窗口中剥离
 | 状态数据库 | `$XDG_STATE_HOME/consign/state.sqlite3` | `~/.local/state/consign/state.sqlite3` |
 | 配置目录 | `$XDG_CONFIG_HOME/consign` | `~/.config/consign` |
 
-XDG 变量为空、未设置或使用相对路径时，Consign 使用默认路径。需要持久状态的功能会在访问数据库时自动初始化它。会话读取命令直接访问 Harness 的原生记录，可以独立于状态库运行。
+XDG 变量为空、未设置或使用相对路径时，Consign 使用默认路径。发现 Thread 时，Consign 将返回的会话元数据写入本地目录，并按需初始化数据库。读取用户输入和模型输出仍直接访问 Harness 的原生记录。
 
 ## 读取会话
 

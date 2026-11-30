@@ -45,9 +45,9 @@ pub enum ResolvedTranscript {
 
 #[derive(Serialize)]
 pub struct ThreadSummary {
-    session_id: String,
-    cwd: Option<String>,
-    modified_at_ms: u64,
+    pub(crate) session_id: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) modified_at_ms: u64,
     inputs_url: String,
 }
 
