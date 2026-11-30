@@ -1,0 +1,126 @@
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use std::env;
+use std::fs::{self, DirBuilder};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const APPLICATION_ID: i32 = i32::from_be_bytes(*b"CNSG");
+const SCHEMA_VERSION: i32 = 1;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[allow(dead_code, reason = "entry point for loading user configuration")]
+pub(crate) fn config_dir() -> Result<PathBuf> {
+    app_dir("XDG_CONFIG_HOME", ".config")
+}
+
+fn database_path() -> Result<PathBuf> {
+    Ok(app_dir("XDG_STATE_HOME", ".local/state")?.join("state.sqlite3"))
+}
+
+fn app_dir(variable: &str, home_relative: &str) -> Result<PathBuf> {
+    if let Some(base) = absolute_env_path(variable) {
+        return Ok(base.join("consign"));
+    }
+    let home = absolute_env_path("HOME")
+        .with_context(|| format!("set {variable} or HOME to an absolute path"))?;
+    Ok(home.join(home_relative).join("consign"))
+}
+
+fn absolute_env_path(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+#[allow(dead_code, reason = "entry point for state-backed commands")]
+pub(crate) fn open_local() -> Result<Connection> {
+    let database = database_path()?;
+    open(&database).with_context(|| format!("open Consign state at {}", database.display()))
+}
+
+fn open(database: &Path) -> Result<Connection> {
+    let directory = database
+        .parent()
+        .context("state database needs a parent directory")?;
+    create_state_directory(directory)?;
+
+    let mut connection = Connection::open_with_flags(
+        database,
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut connection)?;
+    let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    ensure!(
+        mode.eq_ignore_ascii_case("wal"),
+        "could not enable WAL mode"
+    );
+    Ok(connection)
+}
+
+fn create_state_directory(path: &Path) -> Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_dir(), "{} must be a directory", path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o777 == 0o700,
+            "{} must have permissions 0700",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn migrate(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let application_id: i32 =
+        transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+    match (application_id, version) {
+        (0, 0) => {
+            let has_schema: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema)",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(!has_schema, "database is not a Consign state database");
+            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        (APPLICATION_ID, SCHEMA_VERSION) => {}
+        (APPLICATION_ID, _) => anyhow::bail!("unsupported Consign state schema version {version}"),
+        _ => anyhow::bail!("database is not a Consign state database"),
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_creates_and_reopens_the_state_database() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("consign/state.sqlite3");
+
+        drop(open(&database)?);
+        let connection = open(&database)?;
+        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        Ok(())
+    }
+}

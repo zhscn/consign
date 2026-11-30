@@ -21,6 +21,15 @@ Consign 将协作轨迹与通信机制从单个会话的上下文窗口中剥离
 - [INTERACTION.md](INTERACTION.md)：人机交互立场、界面与内核的三条契约、声明式带属性文本媒介，以及界面宿主的七条架构边界
 - [IMPLEMENTATION.md](IMPLEMENTATION.md)：系统进程拓扑、寻址语法、SQLite 数据模型、状态机契约、同机安全边界与各 Harness 接入规格
 
+## 本地状态
+
+| 用途 | XDG 路径 | 默认路径 |
+| --- | --- | --- |
+| 状态数据库 | `$XDG_STATE_HOME/consign/state.sqlite3` | `~/.local/state/consign/state.sqlite3` |
+| 配置目录 | `$XDG_CONFIG_HOME/consign` | `~/.config/consign` |
+
+XDG 变量为空、未设置或使用相对路径时，Consign 使用默认路径。需要持久状态的功能会在访问数据库时自动初始化它。会话读取命令直接访问 Harness 的原生记录，可以独立于状态库运行。
+
 ## 读取会话
 
 `consign resolve` 从本机记录读取链接指向的用户输入和下一条用户输入前的模型输出。`next_input_url` 指向下一条用户输入，便于连续读取。
