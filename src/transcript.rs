@@ -54,7 +54,7 @@ pub struct ThreadSummary {
     pub(crate) session_id: String,
     pub(crate) cwd: Option<String>,
     pub(crate) modified_at_ms: u64,
-    inputs_url: String,
+    pub(crate) inputs_url: String,
 }
 
 #[derive(Serialize)]
@@ -161,24 +161,28 @@ fn text_parts(item: &Value) -> String {
         .join("\n")
 }
 
-pub fn resolve(raw: &str, url: &Url, include_raw: bool) -> Result<ResolvedTranscript> {
-    if let Some(harness) = url
+pub(crate) fn thread_list_harness<'a>(raw: &str, url: &'a Url) -> Result<Option<&'a str>> {
+    let Some(harness) = url
         .path()
         .strip_prefix('/')
         .filter(|path| !path.contains('/'))
-    {
-        ensure!(
-            raw == format!("consign://harness/{harness}"),
-            "expected a canonical Consign thread list URL"
-        );
-        ensure!(!include_raw, "--raw requires a single user input URL");
-        let adapter =
-            adapter_for(harness).with_context(|| format!("unsupported harness: {harness}"))?;
-        return Ok(ResolvedTranscript::Threads {
-            url: raw.into(),
-            threads: adapter.recent_threads()?,
-        });
-    }
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        raw == format!("consign://harness/{harness}"),
+        "expected a canonical Consign thread list URL"
+    );
+    Ok(Some(harness))
+}
+
+pub(crate) fn recent_threads(harness: &str) -> Result<Vec<ThreadSummary>> {
+    let adapter =
+        adapter_for(harness).with_context(|| format!("unsupported harness: {harness}"))?;
+    adapter.recent_threads()
+}
+
+pub fn resolve(raw: &str, url: &Url, include_raw: bool) -> Result<ResolvedTranscript> {
     let address = UserInputAddress::parse(raw, url)?;
     ensure!(
         !include_raw || address.input_id.is_some(),

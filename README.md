@@ -96,8 +96,11 @@ consign self --harness pi --session-id '<session_id>'
 对受支持的 Harness Thread 执行 `index`，Consign 会从完整用户输入中提取指向其他输入的链接并更新本地索引。同一输入反复引用同一链接时，只记录一次。普通 JSONL 在校验前缀后续扫。压缩归档和 OpenCode 导出每次重新扫描。
 
 ```sh
+consign index 'consign://harness/codex'
 consign index 'consign://harness/codex/<source_session>/user_input'
 consign backlinks 'consign://harness/<harness>/<target_session>/user_input/<id>'
 ```
 
-结果的 `sources` 包含引用该目标的原生输入链接。若返回 `next_after`，用 `--after <next_after>` 继续读取。原生历史被裁剪后，索引仍保留已观察到的引用，其来源链接可能已无法打开。
+Harness 级地址发现并直接刷新最近最多 20 个 Thread。命令返回 `refreshed` 和 `failed`。部分刷新失败时，其余 Thread 继续处理，命令输出报告后以非零状态退出。更早的 Thread 可以用输入列表地址单独刷新。
+
+查询结果的 `sources` 包含引用该目标的原生输入链接。若返回 `next_after`，用 `--after <next_after>` 继续读取。原生历史被裁剪后，索引仍保留已观察到的引用，其来源链接可能已无法打开。

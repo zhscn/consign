@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use url::Url;
 
-use crate::{state, transcript};
+use crate::{resolve, state, transcript};
 
 const PAGE_SIZE: usize = 50;
 
@@ -44,8 +44,49 @@ pub(crate) fn query<'a>(target: &'a str, after: Option<&str>) -> Result<Backlink
     })
 }
 
-pub(crate) fn refresh(source: &str) -> Result<()> {
-    let address = transcript::parse_input_link(source, &Url::parse(source)?, false)?;
+#[derive(Serialize)]
+pub(crate) struct RefreshReport<'a> {
+    url: &'a str,
+    refreshed: Vec<String>,
+    pub(crate) failed: Vec<RefreshFailure>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RefreshFailure {
+    url: String,
+    error: String,
+}
+
+pub(crate) fn refresh(source: &str) -> Result<Option<RefreshReport<'_>>> {
+    let url = Url::parse(source).context("invalid Consign URL")?;
+    let Some(harness) = transcript::thread_list_harness(source, &url)? else {
+        refresh_thread(source, &url)?;
+        return Ok(None);
+    };
+
+    let mut report = RefreshReport {
+        url: source,
+        refreshed: Vec::new(),
+        failed: Vec::new(),
+    };
+    for thread in resolve::discover_threads(harness)? {
+        let source = thread.inputs_url;
+        match Url::parse(&source)
+            .map_err(anyhow::Error::from)
+            .and_then(|url| refresh_thread(&source, &url))
+        {
+            Ok(()) => report.refreshed.push(source),
+            Err(error) => report.failed.push(RefreshFailure {
+                url: source,
+                error: format!("{error:#}"),
+            }),
+        }
+    }
+    Ok(Some(report))
+}
+
+fn refresh_thread(source: &str, url: &Url) -> Result<()> {
+    let address = transcript::parse_input_link(source, url, false)?;
     let (harness, session_id) = address.thread_key();
     let mut conn = state::open_local()?;
     conn.execute_batch(

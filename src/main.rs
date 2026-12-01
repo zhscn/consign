@@ -17,7 +17,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Refresh backlinks from a native thread.
+    /// Refresh backlinks from one thread or a harness’s recent threads.
     Index { url: String },
     /// List user inputs that link to an input.
     Backlinks {
@@ -50,7 +50,17 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Index { url } => backlinks::refresh(&url),
+        Command::Index { url } => {
+            if let Some(report) = backlinks::refresh(&url)? {
+                print_json(&report)?;
+                anyhow::ensure!(
+                    report.failed.is_empty(),
+                    "{} thread(s) failed to refresh",
+                    report.failed.len()
+                );
+            }
+            Ok(())
+        }
         Command::Backlinks { url, after } => print_json(&backlinks::query(&url, after.as_deref())?),
         Command::Resolve { url, raw } => print_json(&resolve::resolve(&url, raw)?),
         Command::SelfSession {
