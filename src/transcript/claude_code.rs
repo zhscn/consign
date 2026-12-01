@@ -14,7 +14,7 @@ impl JsonlAdapter for ClaudeCode {
         let files = session_files(&root, 2, |path| {
             path.extension().is_some_and(|ext| ext == "jsonl")
         })?;
-        recent_file_threads("claude-code", files, |path| {
+        Ok(recent_file_threads("claude-code", files, |path| {
             let Some(id) = path
                 .file_stem()
                 .and_then(|id| id.to_str())
@@ -22,14 +22,14 @@ impl JsonlAdapter for ClaudeCode {
             else {
                 return Ok(None);
             };
-            if !self.source_path(id).is_ok_and(|source| source == path) {
+            if self.source_path(id)? != path {
                 return Ok(None);
             }
             let Some(record) = first_record(self, path)? else {
                 return Ok(None);
             };
             Ok(Some((id.into(), record["cwd"].as_str().map(str::to_owned))))
-        })
+        }))
     }
 
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {

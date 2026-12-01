@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::jsonl::{
-    JsonlAdapter, first_record, jsonl_material, line_fingerprint, recent_file_threads,
+    JsonlAdapter, first_record, jsonl_material, line_fingerprint, recent_file_threads, walk_entry,
 };
 use super::{
     Context, Result, ThreadSummary, Value, bail, config_root, ensure, text_parts, valid_component,
@@ -21,7 +21,7 @@ impl JsonlAdapter for Codex {
                 }
             }
         }
-        recent_file_threads("codex", files, |path| {
+        Ok(recent_file_threads("codex", files, |path| {
             let Some(record) = first_record(self, path)? else {
                 return Ok(None);
             };
@@ -40,7 +40,7 @@ impl JsonlAdapter for Codex {
                 id.into(),
                 payload["cwd"].as_str().map(str::to_owned),
             )))
-        })
+        }))
     }
 
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
@@ -120,11 +120,10 @@ fn rollout_files(dir: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry>> 
         .follow_links(false)
         .into_iter()
         .filter_map(|entry| {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    return Some(Err(error).with_context(|| format!("scan {}", dir.display())));
-                }
+            let entry = match walk_entry(entry, dir) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return None,
+                Err(error) => return Some(Err(error)),
             };
             let filename = entry.file_name().to_string_lossy();
             (entry.file_type().is_file()

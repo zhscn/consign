@@ -3,7 +3,7 @@ use walkdir::WalkDir;
 
 use super::jsonl::{
     JsonlAdapter, first_record, jsonl_material, line_fingerprint, recent_file_threads,
-    session_files,
+    session_files, walk_entry,
 };
 use super::{
     Context, Result, ThreadSummary, Value, config_root, ensure, text_parts, valid_component,
@@ -18,7 +18,7 @@ impl JsonlAdapter for Dsh {
             path.file_name()
                 .is_some_and(|name| name == "session.v4.jsonl" || name == "session.v4.jsonl.zstd")
         })?;
-        recent_file_threads("dsh", files, |path| {
+        Ok(recent_file_threads("dsh", files, |path| {
             let Some(record) = first_record(self, path)? else {
                 return Ok(None);
             };
@@ -27,12 +27,12 @@ impl JsonlAdapter for Dsh {
             };
             if record["origin"] == "subagent"
                 || self.header(id, &record).is_err()
-                || !dsh_source(&root, id).is_ok_and(|source| source == path)
+                || dsh_source(&root, id)? != path
             {
                 return Ok(None);
             }
             Ok(Some((id.into(), record["cwd"].as_str().map(str::to_owned))))
-        })
+        }))
     }
 
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
@@ -107,7 +107,9 @@ fn dsh_source(root: &Path, session: &str) -> Result<PathBuf> {
         .max_depth(3)
         .follow_links(false)
     {
-        let entry = entry.with_context(|| format!("scan {}", root.display()))?;
+        let Some(entry) = walk_entry(entry, root)? else {
+            continue;
+        };
         if !entry.file_type().is_file()
             || entry
                 .path()

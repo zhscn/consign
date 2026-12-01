@@ -101,7 +101,7 @@ consign index 'consign://harness/codex/<source_session>/user_input'
 consign backlinks 'consign://harness/<harness>/<target_session>/user_input/<id>'
 ```
 
-Harness 级地址发现并直接刷新最近最多 20 个 Thread。命令返回 `refreshed` 和 `failed`。部分刷新失败时，其余 Thread 继续处理，命令输出报告后以非零状态退出。更早的 Thread 可以用输入列表地址单独刷新。
+Harness 级地址发现并直接刷新最近最多 20 个 Thread。发现阶段遇到无法读取的候选文件时，会向 stderr 报告并继续发现其他会话。命令返回 `refreshed` 和 `failed`。部分刷新失败时，其余 Thread 继续处理，命令输出报告后以非零状态退出。更早的 Thread 可以用输入列表地址单独刷新。
 
 查询结果的 `sources` 包含引用该目标的原生输入链接。若返回 `next_after`，用 `--after <next_after>` 继续读取。原生历史被裁剪后，索引仍保留已观察到的引用，其来源链接可能已无法打开。
 

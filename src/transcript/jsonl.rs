@@ -180,7 +180,9 @@ pub(super) fn find_project_transcript(
         .max_depth(2)
         .follow_links(false)
     {
-        let entry = entry.with_context(|| format!("scan {}", root.display()))?;
+        let Some(entry) = walk_entry(entry, root)? else {
+            continue;
+        };
         if entry.file_type().is_file() && entry.file_name().to_str().is_some_and(&matches) {
             ensure!(
                 found.is_none(),
@@ -212,12 +214,28 @@ pub(super) fn session_files(
         .max_depth(depth)
         .follow_links(false)
     {
-        let entry = entry.with_context(|| format!("scan {}", root.display()))?;
+        let Some(entry) = walk_entry(entry, root)? else {
+            continue;
+        };
         if entry.file_type().is_file() && matches(entry.path()) {
             files.push(entry.into_path());
         }
     }
     Ok(files)
+}
+
+pub(super) fn walk_entry(
+    entry: walkdir::Result<walkdir::DirEntry>,
+    root: &Path,
+) -> Result<Option<walkdir::DirEntry>> {
+    match entry {
+        Ok(entry) => Ok(Some(entry)),
+        Err(error) if error.depth() > 0 => {
+            eprintln!("Warning: skip entry under {}: {error}", root.display());
+            Ok(None)
+        }
+        Err(error) => Err(error).with_context(|| format!("scan {}", root.display())),
+    }
 }
 
 pub(super) fn first_record(adapter: &impl JsonlAdapter, path: &Path) -> Result<Option<Value>> {
@@ -235,18 +253,32 @@ pub(super) fn recent_file_threads(
     harness: &str,
     files: impl IntoIterator<Item = PathBuf>,
     metadata: impl Fn(&Path) -> Result<Option<(String, Option<String>)>>,
-) -> Result<Vec<ThreadSummary>> {
-    let mut candidates = files
-        .into_iter()
-        .map(|path| Ok((Reverse(path.metadata()?.modified()?), path)))
-        .collect::<Result<Vec<_>>>()?;
+) -> Vec<ThreadSummary> {
+    let mut candidates = Vec::new();
+    for path in files {
+        match path.metadata().and_then(|metadata| metadata.modified()) {
+            Ok(modified) => candidates.push((Reverse(modified), path)),
+            Err(error) => eprintln!(
+                "Warning: skip {harness} candidate {}: {error}",
+                path.display()
+            ),
+        }
+    }
     candidates.sort_unstable();
 
     let mut threads = Vec::new();
     let mut seen = HashSet::new();
     for (Reverse(modified), path) in candidates {
-        let Some((id, cwd)) = metadata(&path)? else {
-            continue;
+        let (id, cwd) = match metadata(&path) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!(
+                    "Warning: skip {harness} candidate {}: {error:#}",
+                    path.display()
+                );
+                continue;
+            }
         };
         if !valid_component(&id) || !seen.insert(id.clone()) {
             continue;
@@ -265,7 +297,7 @@ pub(super) fn recent_file_threads(
             break;
         }
     }
-    Ok(threads)
+    threads
 }
 
 const CHECKPOINT_VERSION: u32 = 1;
@@ -450,6 +482,27 @@ mod tests {
             session_id: "test".into(),
             input_id: None,
         }
+    }
+
+    #[test]
+    fn discovery_skips_missing_files_and_invalid_headers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let valid = root.path().join("valid.jsonl");
+        let invalid = root.path().join("invalid.jsonl");
+        std::fs::write(&valid, HEADER)?;
+        std::fs::write(&invalid, "invalid JSON\n")?;
+        let threads = recent_file_threads(
+            "codex",
+            [root.path().join("missing.jsonl"), invalid, valid],
+            |path| {
+                Ok(first_record(&Codex, path)?.and_then(|record| {
+                    record["payload"]["id"].as_str().map(|id| (id.into(), None))
+                }))
+            },
+        );
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].session_id, "test");
+        Ok(())
     }
 
     #[test]

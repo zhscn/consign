@@ -17,7 +17,7 @@ impl JsonlAdapter for Agy {
         let files = session_files(&root.join("brain"), 4, |path| {
             path.ends_with(".system_generated/logs/transcript_full.jsonl")
         })?;
-        recent_file_threads("agy", files, |path| {
+        Ok(recent_file_threads("agy", files, |path| {
             let Some(id) = path
                 .ancestors()
                 .nth(3)
@@ -29,7 +29,7 @@ impl JsonlAdapter for Agy {
             };
             let database = root.join("conversations").join(format!("{id}.db"));
             Ok(Some((id.into(), session_workspace(&database))))
-        })
+        }))
     }
 
     fn raw_material(&self, path: &Path, writer_version: Option<String>, jsonl: String) -> Value {
