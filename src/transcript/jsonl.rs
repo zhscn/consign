@@ -285,9 +285,19 @@ fn scan_jsonl(
     visit: &mut InputVisitor<'_>,
 ) -> Result<Option<String>> {
     let path = adapter.source_path(&address.session_id)?;
-    let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    scan_jsonl_path(adapter, address, &path, checkpoint, visit)
+}
+
+fn scan_jsonl_path(
+    adapter: &impl JsonlAdapter,
+    address: &UserInputAddress,
+    path: &Path,
+    checkpoint: Option<&str>,
+    visit: &mut InputVisitor<'_>,
+) -> Result<Option<String>> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let before = file.metadata()?;
-    let compressed = adapter.is_compressed(&path);
+    let compressed = adapter.is_compressed(path);
     let mut digest = Sha256::new();
     let (mut offset, mut line) = (0, 0);
 
@@ -298,15 +308,7 @@ fn scan_jsonl(
         && prior.version == CHECKPOINT_VERSION
         && (1..=before.len()).contains(&prior.offset)
     {
-        let mut remaining = prior.offset;
-        let mut bytes = [0; 64 * 1024];
-        while remaining > 0 {
-            let limit = remaining.min(bytes.len() as u64) as usize;
-            let read = file.read(&mut bytes[..limit])?;
-            ensure!(read > 0, "log truncated during prefix verification");
-            digest.update(&bytes[..read]);
-            remaining -= read as u64;
-        }
+        digest = read_prefix(&mut file, prior.offset)?;
         if digest.clone().finalize().as_slice() == prior.digest {
             (offset, line) = (prior.offset, prior.line);
         } else {
@@ -336,11 +338,13 @@ fn scan_jsonl(
         }
     }
     ensure!(line > 0, "log has no complete record");
-    ensure!(
-        same_snapshot(&before, &file.metadata()?)? && same_snapshot(&before, &path.metadata()?)?,
-        "log changed during scan; retry"
-    );
-
+    let digest = digest.finalize().into();
+    verify_scan(
+        &mut file,
+        path,
+        &before,
+        (!compressed).then_some((offset, digest)),
+    )?;
     if compressed {
         return Ok(None);
     }
@@ -348,23 +352,156 @@ fn scan_jsonl(
         version: CHECKPOINT_VERSION,
         offset,
         line,
-        digest: digest.finalize().into(),
+        digest,
     })?))
+}
+
+fn read_prefix(file: &mut File, mut remaining: u64) -> Result<Sha256> {
+    let mut digest = Sha256::new();
+    let mut bytes = [0; 64 * 1024];
+    while remaining > 0 {
+        let limit = remaining.min(bytes.len() as u64) as usize;
+        file.read_exact(&mut bytes[..limit])
+            .context("read log prefix")?;
+        digest.update(&bytes[..limit]);
+        remaining -= limit as u64;
+    }
+    Ok(digest)
+}
+
+fn verify_scan(
+    file: &mut File,
+    path: &Path,
+    before: &Metadata,
+    prefix: Option<(u64, [u8; 32])>,
+) -> Result<()> {
+    let after = file.metadata()?;
+    let at_path = path.metadata()?;
+    if same_snapshot(before, &after)? && same_snapshot(before, &at_path)? {
+        return Ok(());
+    }
+
+    let (offset, digest) = prefix.context("compressed log changed during scan; retry")?;
+    ensure!(
+        same_file(before, &after)
+            && same_file(before, &at_path)
+            && after.len() >= before.len()
+            && at_path.len() >= after.len()
+            && at_path.len() > before.len(),
+        "log changed during scan; retry"
+    );
+
+    // Growth alone does not prove an append. Recheck the bytes that produced
+    // the results, leaving any newly completed lines for the next scan.
+    file.rewind()?;
+    let verified = read_prefix(file, offset)?.finalize();
+    let verified_at_path = path.metadata()?;
+    ensure!(
+        verified.as_slice() == digest
+            && same_file(before, &verified_at_path)
+            && (verified_at_path.len() > at_path.len()
+                || same_snapshot(&at_path, &verified_at_path)?),
+        "log changed during scan; retry"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file(before: &Metadata, after: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (before.dev(), before.ino()) == (after.dev(), after.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_before: &Metadata, _after: &Metadata) -> bool {
+    true
 }
 
 fn same_snapshot(before: &Metadata, after: &Metadata) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (
-            before.dev(),
-            before.ino(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
-        {
+        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
             return Ok(false);
         }
     }
-    Ok(before.len() == after.len() && before.modified()? == after.modified()?)
+    Ok(same_file(before, after)
+        && before.len() == after.len()
+        && before.modified()? == after.modified()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::codex::Codex;
+    use std::{fs::OpenOptions, io::Write};
+
+    const HEADER: &str = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"test\"}}\n";
+
+    fn input(text: &str) -> String {
+        format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"{text}\"}}}}\n"
+        )
+    }
+
+    fn address() -> UserInputAddress {
+        UserInputAddress {
+            harness: "codex".into(),
+            session_id: "test".into(),
+            input_id: None,
+        }
+    }
+
+    #[test]
+    fn appending_during_scan_leaves_the_new_input_for_the_next_scan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rollout.jsonl");
+        let second = input("second");
+        std::fs::write(
+            &path,
+            format!("{HEADER}{}{}", input("first"), second.trim_end()),
+        )?;
+        let mut seen = Vec::new();
+        let checkpoint = scan_jsonl_path(&Codex, &address(), &path, None, &mut |_, text| {
+            seen.push(text.to_owned());
+            OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(b"\n")?;
+            Ok(())
+        })?;
+        assert_eq!(seen, ["first"]);
+
+        scan_jsonl_path(
+            &Codex,
+            &address(),
+            &path,
+            checkpoint.as_deref(),
+            &mut |_, text| {
+                seen.push(text.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(seen, ["first", "second"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_growth_that_rewrites_the_processed_prefix() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rollout.jsonl");
+        std::fs::write(&path, format!("{HEADER}{}", input("first")))?;
+        let result = scan_jsonl_path(&Codex, &address(), &path, None, &mut |_, _| {
+            std::fs::write(
+                &path,
+                format!("{HEADER}{}{}", input("other"), input("second")),
+            )?;
+            Ok(())
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "log changed during scan; retry"
+        );
+        Ok(())
+    }
 }
