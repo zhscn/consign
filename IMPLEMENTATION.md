@@ -448,7 +448,7 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | `indexed_threads` | `(harness, session_id)` 为主键，`revision` 为每次提交递增的版本，`checkpoint` 保存适配器提供的版本化检查点，归档扫描可留空 |
 | `thread_mentions` | `target_url`、`source_input_url`、`source_harness`、`source_session_id`。主键为 `(target_url, source_input_url)`，来源 Thread 的两列作为外键关联 `indexed_threads`，辅助索引用这两列和 `source_input_url` 定位待更新的引用 |
 
-`consign index <inputs-url>` 刷新一个受支持的原生 Thread。输入列表 URL 供命令定位来源，数据库用原生 Thread 标识归组。`consign index consign://harness/<harness>` 复用 Thread 发现逻辑，先登记最近发现的会话，再在同一次调用中逐个刷新。每个 Thread 独立提交，失败时保留上次结果并继续处理其余 Thread。扫描状态与 `native_threads` 使用同一组标识，显式刷新也能处理尚未进入发现目录的 Thread。`consign backlinks <input-url>` 按目标输入查询来源。目标链接通过现有地址契约校验，索引时无需读取目标内容。同一条输入反复提及同一目标时，唯一键只保留一条边。不同输入中的提及分别保留。查询反向引用按 `target_url` 走主键，可用上页最后一个 `source_input_url` 继续扫描。
+`consign index <inputs-url>` 刷新一个受支持的原生 Thread。输入列表 URL 供命令定位来源，数据库用原生 Thread 标识归组。`consign index consign://harness/<harness>` 复用 Thread 发现逻辑，先登记最近发现的会话，再在同一次调用中逐个刷新。每个 Thread 独立提交，失败时保留上次结果并继续处理其余 Thread。扫描状态与 `native_threads` 使用同一组标识，显式刷新也能处理尚未进入发现目录的 Thread。`consign backlinks <input-url>` 按目标输入查询来源。目标链接通过现有地址契约校验，索引时无需读取目标内容。同一条输入反复提及同一目标时，唯一键只保留一条边。不同输入中的提及分别保留。查询反向引用按 `target_url` 走主键，可用上页最后一个 `source_input_url` 继续扫描。传入 Thread 的输入列表 URL 时，按规范 URL 前缀做索引范围查询，结果包含目标和来源输入地址，并按 `(target_url, source_input_url)` 排序和分页。两种查询每页最多返回 50 条。
 
 **续扫取决于来源的读写契约。** 对可定位的 JSONL，检查点保存最后一个完整记录后的字节偏移、已处理行数及前缀摘要。适配器打开文件后记录本轮的读取上界，按偏移恢复行号和解析所需的上下文。末尾未换行的记录留给下次扫描，检查点停在上一个完整记录之后。写入端能保证同一来源版本只追加时，适配器可直接定位到尾部。允许原地修改的文件需要先流式校验已处理前缀，摘要一致后只解析新记录。这个路径仍要读取旧字节，但省去了对旧记录的解析、提及提取和数据库更新。文件大小、时间戳和 inode 可帮助发现异常。扫描期间普通日志增长时，适配器再次校验本轮实际处理的前缀，校验通过就发布当前结果，新增的内容留到下轮。检测到截断、替换或前缀改写时放弃本次结果。
 

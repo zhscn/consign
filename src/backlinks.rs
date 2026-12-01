@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use url::Url;
@@ -8,17 +8,46 @@ use crate::{resolve, state, transcript};
 const PAGE_SIZE: usize = 50;
 
 #[derive(Serialize)]
-pub(crate) struct Backlinks<'a> {
-    url: &'a str,
-    sources: Vec<String>,
-    next_after: Option<String>,
+#[serde(untagged)]
+pub(crate) enum Backlinks<'a> {
+    Input {
+        url: &'a str,
+        sources: Vec<String>,
+        next_after: Option<String>,
+    },
+    Thread {
+        url: &'a str,
+        mentions: Vec<Mention>,
+        next_after: Option<Mention>,
+    },
 }
 
-pub(crate) fn query<'a>(target: &'a str, after: Option<&str>) -> Result<Backlinks<'a>> {
-    transcript::parse_input_link(target, &Url::parse(target)?, true)?;
+#[derive(Clone, Serialize)]
+pub(crate) struct Mention {
+    target_url: String,
+    source_input_url: String,
+}
+
+pub(crate) fn query<'a>(
+    target: &'a str,
+    after: Option<&str>,
+    after_target: Option<&str>,
+) -> Result<Backlinks<'a>> {
+    let address = transcript::parse_input_address(target, &Url::parse(target)?)?;
     if let Some(after) = after {
         transcript::parse_input_link(after, &Url::parse(after)?, true)?;
     }
+    if !address.is_single_input() {
+        ensure!(
+            after.is_some() == after_target.is_some(),
+            "thread pagination requires both --after and --after-target"
+        );
+        return query_thread(target, after.zip(after_target));
+    }
+    ensure!(
+        after_target.is_none(),
+        "--after-target requires a thread input list URL"
+    );
     let conn = state::open_local()?;
     let mut stmt = conn.prepare(
         "SELECT source_input_url FROM thread_mentions
@@ -37,9 +66,59 @@ pub(crate) fn query<'a>(target: &'a str, after: Option<&str>) -> Result<Backlink
     } else {
         None
     };
-    Ok(Backlinks {
+    Ok(Backlinks::Input {
         url: target,
         sources,
+        next_after,
+    })
+}
+
+fn query_thread<'a>(target: &'a str, after: Option<(&str, &str)>) -> Result<Backlinks<'a>> {
+    let prefix = format!("{target}/");
+    // In SQLite's binary ordering, '0' is the next byte after '/'.
+    let upper_bound = format!("{target}0");
+    let (after_source, after_target) = after.unwrap_or(("", &prefix));
+    if after.is_some() {
+        transcript::parse_input_link(after_target, &Url::parse(after_target)?, true)?;
+        ensure!(
+            after_target.starts_with(&prefix),
+            "--after-target must belong to the queried thread"
+        );
+    }
+
+    let conn = state::open_local()?;
+    let mut stmt = conn.prepare(
+        "SELECT target_url, source_input_url FROM thread_mentions
+         WHERE target_url >= ?1 AND target_url < ?2
+           AND (target_url, source_input_url) > (?3, ?4)
+         ORDER BY target_url, source_input_url LIMIT ?5",
+    )?;
+    let mut mentions = stmt
+        .query_map(
+            params![
+                prefix,
+                upper_bound,
+                after_target,
+                after_source,
+                PAGE_SIZE as i64 + 1
+            ],
+            |row| {
+                Ok(Mention {
+                    target_url: row.get(0)?,
+                    source_input_url: row.get(1)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_after = if mentions.len() > PAGE_SIZE {
+        mentions.truncate(PAGE_SIZE);
+        mentions.last().cloned()
+    } else {
+        None
+    };
+    Ok(Backlinks::Thread {
+        url: target,
+        mentions,
         next_after,
     })
 }

@@ -19,12 +19,15 @@ struct Cli {
 enum Command {
     /// Refresh backlinks from one thread or a harness’s recent threads.
     Index { url: String },
-    /// List user inputs that link to an input.
+    /// List references to a user input or a thread’s user inputs.
     Backlinks {
         url: String,
         /// Continue after this source input URL.
         #[arg(long)]
         after: Option<String>,
+        /// Target input URL paired with --after for thread pagination.
+        #[arg(long, requires = "after")]
+        after_target: Option<String>,
     },
     /// Resolve a conversation link.
     Resolve {
@@ -61,7 +64,15 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Backlinks { url, after } => print_json(&backlinks::query(&url, after.as_deref())?),
+        Command::Backlinks {
+            url,
+            after,
+            after_target,
+        } => print_json(&backlinks::query(
+            &url,
+            after.as_deref(),
+            after_target.as_deref(),
+        )?),
         Command::Resolve { url, raw } => print_json(&resolve::resolve(&url, raw)?),
         Command::SelfSession {
             harness,

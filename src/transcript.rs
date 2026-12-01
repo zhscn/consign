@@ -20,6 +20,10 @@ pub(crate) struct UserInputAddress {
 }
 
 impl UserInputAddress {
+    pub(crate) fn is_single_input(&self) -> bool {
+        self.input_id.is_some()
+    }
+
     pub(crate) fn thread_key(&self) -> (&str, &str) {
         (&self.harness, &self.session_id)
     }
@@ -231,7 +235,7 @@ trait TranscriptAdapter {
 }
 
 pub(crate) fn parse_input_link(raw: &str, url: &Url, single: bool) -> Result<UserInputAddress> {
-    let address = UserInputAddress::parse(raw, url)?;
+    let address = parse_input_address(raw, url)?;
     ensure!(
         address.input_id.is_some() == single,
         "expected {}",
@@ -241,6 +245,11 @@ pub(crate) fn parse_input_link(raw: &str, url: &Url, single: bool) -> Result<Use
             "a user input collection URL"
         }
     );
+    Ok(address)
+}
+
+pub(crate) fn parse_input_address(raw: &str, url: &Url) -> Result<UserInputAddress> {
+    let address = UserInputAddress::parse(raw, url)?;
     ensure!(
         adapter_for(&address.harness).is_some(),
         "unsupported harness: {}",
