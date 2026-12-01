@@ -12,9 +12,9 @@ Consign 是一个运行在本地的中心化协作服务：守护进程（`consi
 
 系统中所有参与者共享同一套 IPC 原语（`resolve / backlinks / send / post / record_evidence`），差异仅体现在授权级别与唤醒方式上：
 
-- **操作者（Operator）**：通过人类接口拥有最高裁决权（确认待办、批准外部副作用、设立工程决定、接管会话），同时也是所有消费级订阅会话的唯一输入发起方。
-- **订阅会话（Observed Session，`mode = observed`）**：由操作者在 Codex、agy 等官方客户端内亲自发起每一轮交互；会话内的模型通过注入的 Consign MCP 主动访问协作网络，守护进程同时在后台增量观察其落盘的原生记录。**Consign 绝不向订阅会话注入或自动发送轮次输入。**
-- **API 会话（Driven Session，`mode = driven`）**：由 Consign 显式携带按量计费的 API key 启动，可由内部驱动器根据消息入队事件自动唤醒并推进下一轮（见第 6 节），同时同样注入 Consign MCP 并接受原生记录观察。
+- **操作者（Operator）**：通过人类接口拥有最高裁决权（确认待办、批准外部副作用、设立工程决定、接管会话）。
+- **观察模式（Observed Session，`mode = observed`）**：操作者在 Harness 原生客户端内发起轮次。会话内的模型可以调用 Consign MCP，守护进程从原生记录观察交互。
+- **驱动模式（Driven Session，`mode = driven`）**：Consign 通过官方执行接口发起任务，按 Harness、接口、认证方式和适用条款检查自动委派准入。Harness 负责执行任务，Consign 记录轮次和结果（见第 6 节）。
 - **`@name` 订阅处理器（Named Handler）**：挂载在命名地址（如 `@review`）上的持久订阅消费者，可按需配置为静态 prompt 模板、确定性规则脚本，或携带 API key 运行的后台模型消费者。
 
 ### 1.2 核心组件与状态归属
@@ -29,14 +29,14 @@ Consign 是一个运行在本地的中心化协作服务：守护进程（`consi
 | **Policy（Decision API）** | 统一策略决策点：读取授权、投递准入、血缘隔离、资源锁、副作用审批与 Hook 工具拦截 | 规则配置、`approvals` / `policy_audit` / `locks` |
 | **Consign MCP** | 注入执行会话的工具集，调用按会话绑定或记录出处，写入操作强制幂等去重 | `tool_calls` |
 | **原生会话观察器** | 按游标与前缀哈希增量导入原生日志，提取轮次、投递标记、工具调用与提及关系 | `observation_config` / `sessions` / `transcript_lines` / `turns` |
-| **API 唤醒驱动器** | 仅作用于 API 会话：启动与续接轮次、对接审批回调、崩溃后状态核对、操作者接管与归还 | `sessions` / `turns` / `attempts` / `worktrees` |
+| **会话驱动器** | 启动与续接轮次、对接审批回调、崩溃后核对状态，并按接口能力支持操作者接管与归还 | `sessions` / `turns` / `attempts` / `worktrees` |
 
 ### 1.3 进程拓扑与部署模型
 
 ```mermaid
 flowchart TB
   OP["操作者 / 界面宿主"]
-  H["订阅会话（原生 Harness 客户端）"]
+  H["观察模式（原生 Harness 客户端）"]
   LOGS["落盘原生会话记录（JSONL）"]
   subgraph D["consign daemon（单机守护进程）"]
     HAPI["人类特权接口（operator.sock）"]
@@ -45,10 +45,10 @@ flowchart TB
     OBS["原生会话观察器"]
     IDX["寻址解析与提及索引"]
     SUB["订阅分发与 @name 处理器"]
-    DRV["API 唤醒驱动器"]
+    DRV["会话驱动器"]
     DB["SQLite（WAL 模式）"]
   end
-  HA["API 会话（codex app-server / agy headless）"]
+  HA["驱动模式会话（Codex app-server / AGY ACP 或 headless CLI）"]
   OP --> H
   OP --> HAPI
   OP --> QAPI
@@ -85,7 +85,7 @@ consign/
 │   ├── consign-observe/  # 各 Harness 原生日志增量扫描、前缀校验与轮次投影
 │   ├── consign-mcp/      # Consign MCP stdio 服务端、会话身份绑定与工具调用去重转发
 │   ├── consign-sub/      # 订阅游标分发、批量防抖唤醒、@name 模板/规则/后台 API 消费者
-│   ├── consign-drive/    # API 会话驱动器（Codex app-server / agy headless）、进程组与 Worktree 管理
+│   ├── consign-drive/    # 驱动模式会话驱动器（Codex app-server / agy headless）、进程组与 Worktree 管理
 │   ├── consign-daemon/   # 双通道 Socket 监听、事务调度、崩溃恢复核对与事件推送
 │   └── consign-cli/      # consign up / sessions / resolve / backlinks / span / pin / mcp 等命令行入口
 ```
@@ -188,7 +188,7 @@ consign://handle/review                                命名流程入口（对�
 观察器在扫描原生记录行时提取以下结构化信息：
 
 - **轮次边界与有效载荷**：识别每轮的开始事件（如 Codex `task_started`）、结束/中止事件（`task_complete` / `turn_aborted`）、起止时间戳及 token 用量（`token_usage_record`）。提取用户输入时自动过滤掉 Harness 注入的系统上下文（例如在 Codex 中仅保留 `provenance.type == "user"` 的文本块，忽略 `agents_md` 等自动注入块）；提取模型输出时锁定最终答复（`phase == "final_answer"` 或 `last_agent_message`）。
-- **发起方（`origin`）与投递标记（Delivery Marker）**：订阅会话的轮次标记为 `origin = operator`，API 驱动器触发的轮次标记为 `origin = driver`。对于交由操作者手工送达订阅会话的意图消息，消息正文末尾附带包含 `consign://msg/<id>` 的标准投递标记；**观察器仅在原生会话的用户输入（`role == "user"`）中识别该投递标记**，按消息版本与目标轮次去重后将消息状态更新为 `Delivered`（关联 `turns.delivered_message_id`），而在模型输出或其他位置出现的消息链接仅作为普通提及写入 `mentions`。若操作者粘贴时手动删去了投递标记，可通过人类接口显式指定送达轮次。
+- **发起方（`origin`）与投递标记（Delivery Marker）**：人工发起的轮次标记为 `origin = operator`，会话驱动器触发的轮次标记为 `origin = driver`。对于交由操作者手工送达观察模式会话的意图消息，消息正文末尾附带包含 `consign://msg/<id>` 的标准投递标记；**观察器仅在原生会话的用户输入（`role == "user"`）中识别该投递标记**，按消息版本与目标轮次去重后将消息状态更新为 `Delivered`（关联 `turns.delivered_message_id`），而在模型输出或其他位置出现的消息链接仅作为普通提及写入 `mentions`。若操作者粘贴时手动删去了投递标记，可通过人类接口显式指定送达轮次。
 - **操作者追问关联（`responds_to_turn_id`）**：当操作者在原生会话中针对上一轮结论继续追问且具备明确指向依据时，记录 `responds_to_turn_id` 指向被回应的轮次；提出全新任务或指向不明时留空。
 - **MCP 工具调用归属**：识别原生日志中对 Consign MCP 工具的调用记录，用于事后补充会话与轮次出处。
 
@@ -211,7 +211,7 @@ consign://handle/review                                命名流程入口（对�
 
 写入操作以及依赖上下文的查询（`self`、`inbox`）需要识别当前调用所属的会话身份。身份来源按可信等级分为三级：
 
-1. **启动/注入时可信绑定（最高优先级）**：Consign 启动 API 会话时，或界面宿主按会话拉起独立 MCP 进程时（如 `consign mcp --session <id>` 或 ACP `session/new`），直接将受信任的会话 ID 注入 MCP 进程。
+1. **启动/注入时可信绑定（最高优先级）**：Consign 启动 驱动模式会话时，或界面宿主按会话拉起独立 MCP 进程时（如 `consign mcp --session <id>` 或 ACP `session/new`），直接将受信任的会话 ID 注入 MCP 进程。
 2. **Harness 工具进程环境变量**：部分 Harness 在派生工具子进程时注入会话标识（如 Codex 的 `CODEX_THREAD_ID`、agy 的 `ANTIGRAVITY_CONVERSATION_ID`，见附录 A）；若 MCP Server 进程由 Harness 按会话拉起并继承该变量，可据此识别会话。
 3. **原生日志事后归属**：若 MCP 以全局单例方式注册，调用发生时的参数与返回结果会落盘到对应会话的原生 JSONL 记录中，由观察器在扫描日志时事后关联回具体会话与轮次。
 
@@ -241,7 +241,7 @@ consign://handle/review                                命名流程入口（对�
   - `narrowing`（收窄型）：纯粹在既有方向上增加约束或缩小范围（例如“本轮仅补充日志”、“严禁修改 `Cargo.toml`”）；
   - `other`（非收窄型，**默认值**）：改变目标方向、放宽既有限制或性质无法自动判定。
 - **工程证据（Evidence）**：审查发现、故障复现结果、基准测试数据等，必须通过 `artifact_ids` 绑定至少一个不可变引用（如 `git_snapshot` 或已固定的 `transcript_span`），并记录产出时的环境指纹（`env_json`）与决定集版本（`decision_version`）。一旦所绑定的底层代码快照被新快照取代，该证据自动标记为过期（`stale_reason`）；而若仅仅是工作流决定集版本推进，证据只附加“产出于旧决定集 vN”提示，不自动作废。
-- **会话血缘（Lineage）**：通过 `sessions.parent_session_id`（提取自 Harness 原生 fork 元数据或交接时的显式标注）追踪会话派生链。系统强制执行**独立复核血缘隔离不变量**：承载“审查 / 复核”意图的目标会话，绝不能位于被审代码的作者会话或修复者会话的血缘链内。若目标是 API 驱动会话，策略引擎在准入阶段直接硬阻断；若目标是操作者推进的订阅会话，观察器在识别到投递标记后立即标出利益冲突告警，交由操作者裁决。
+- **会话血缘（Lineage）**：通过 `sessions.parent_session_id`（提取自 Harness 原生 fork 元数据或交接时的显式标注）追踪会话派生链。系统强制执行**独立复核血缘隔离不变量**：承载“审查 / 复核”意图的目标会话，绝不能位于被审代码的作者会话或修复者会话的血缘链内。若目标是 驱动模式会话，策略引擎在准入阶段直接硬阻断；若目标是操作者推进的会话，观察器在识别到投递标记后立即标出利益冲突告警，交由操作者裁决。
 - **操作者介入记录（Intervention）**：凡是操作者在确认前编辑意图消息、驳回提议，或策略引擎按规则改写消息（`mutate`），事件表 `events` 均在 `payload_json` 中完整保存**修改前原稿、修改后内容及驳回/改写理由**；结合原生会话中记录的 `raw_input` 与 `responds_to_turn_id`，构成完整的认知纠偏轨迹。
 
 ### 4.3 意图消息生命周期与状态机
@@ -256,27 +256,27 @@ stateDiagram-v2
   Proposed --> Queued: 策略直接放行
   Held --> Rejected: 操作者驳回（保留原稿与理由）
   Held --> Queued: 操作者确认（可编辑，冻结 confirmed_decision_version）
-  Queued --> InProgress: @name 处理器领取 或 API 驱动器发出
-  Queued --> Delivered: 观察器在订阅会话人工输入中识别到投递标记
+  Queued --> InProgress: @name 处理器领取 或 会话驱动器发出
+  Queued --> Delivered: 观察器在观察模式会话的人工输入中识别到投递标记
   InProgress --> Replied: 处理器执行完成 或 API 轮次回复入账
   Delivered --> Replied: 接收方登记证据/回复 或 操作者标记完成
   Replied --> [*]
   Rejected --> [*]
 ```
 
-- **发往 `@name` 处理器或 API 会话**：走 `Queued → InProgress → Replied` 自动执行路径；
-- **发往订阅会话**：`Queued` 表示消息正位于操作者待办队列中等待人工送达；操作者将其送入目标会话输入框并由观察器识别到投递标记后转为 `Delivered`；接收方模型调用 `record_evidence` / `send` / `post` 引用该消息交付结果（或由操作者手动标记回复轮次）后转为 `Replied`。
+- **发往 `@name` 处理器或 驱动模式会话**：走 `Queued → InProgress → Replied` 自动执行路径；
+- **发往观察模式会话**：`Queued` 表示消息正位于操作者待办队列中等待人工送达；操作者将其送入目标会话输入框并由观察器识别到投递标记后转为 `Delivered`；接收方模型调用 `record_evidence` / `send` / `post` 引用该消息交付结果（或由操作者手动标记回复轮次）后转为 `Replied`。
 
 除主路径外，涉及资源互斥、并发变更与故障恢复的状态流转如下：
 
 | 当前状态 | 触发条件 | 目标状态 |
 | --- | --- | --- |
-| `Queued` | 目标关联的排他资源锁不可用，或目标 API 会话正忙 / 处于被操作者接管状态 | `WaitingResource` |
-| `WaitingResource` | 资源锁释放 或 目标 API 会话恢复空闲 | `Queued` |
+| `Queued` | 目标关联的排他资源锁不可用，或目标 驱动模式会话正忙 / 处于被操作者接管状态 | `WaitingResource` |
+| `WaitingResource` | 资源锁释放 或 目标 驱动模式会话恢复空闲 | `Queued` |
 | `Queued` / `Delivered` | 使用前乐观准入校验发现非收窄型决定变更，或依赖的引用/证据已失效（见 4.4） | `Held` |
 | `Queued` | 超过 `timeout_at` 仍未获处理 | `Escalated` |
 | `InProgress` | 后台处理器意外中断，且所做操作满足纯幂等重试条件 | `Queued` |
-| `InProgress` | 执行中断且包含不确定外部副作用，或 API 驱动轮次启动状态不明（见 6.2） | `NeedsConfirmation` |
+| `InProgress` | 执行中断且包含不确定外部副作用，或 驱动轮次启动状态不明（见 6.2） | `NeedsConfirmation` |
 | `NeedsConfirmation` | 操作者核对现场后确认安全重试 | `Queued` |
 | `NeedsConfirmation` | 操作者判定无法自动恢复，需人工接手处理 | `Escalated` |
 | `Escalated` | 操作者改派目标端点或修正后重新入队 | `Queued` |
@@ -287,7 +287,7 @@ stateDiagram-v2
 
 一条消息从确认（记录 `confirmed_decision_version` 及可选的参考流游标 `expected_stream_seq`）到真正被目标端点消费之间，所属工作流的决定集版本 `streams.decision_version` 可能已经向前推进。
 
-内核在**消息真正被消费的时刻**强制执行乐观并发准入：若目标是 `@name` 处理器或 API 会话，在 `Queued → InProgress` 的领取事务内自动执行；若目标是订阅会话，则由接收方模型调用 `use_message(link, idempotency_key)` 在写入事务内显式触发：
+内核在**消息真正被消费的时刻**强制执行乐观并发准入：若目标是 `@name` 处理器或 驱动模式会话，在 `Queued → InProgress` 的领取事务内自动执行；若目标是观察模式会话，则由接收方模型调用 `use_message(link, idempotency_key)` 在写入事务内显式触发：
 
 1. **版本未变（`current_version == confirmed_decision_version`）**：准入通过，返回当前有效决定集与解析后的引用内容。
 2. **版本已推进，且区间内新增/变更的决定全部为 `effect = narrowing`（收窄型）**：准入通过，自动附带最新决定集一并返回，使执行方直接遵守收窄后的最新约束。
@@ -307,9 +307,9 @@ Consign 保证工具调用结果、实体状态迁移与账本事件（`events`�
 | **处理器进入持久等待** | 将等待目标写入 `subscriptions.waiting_on_json`，追加等待事件，释放执行槽位 |
 | **会话调用写入工具** | 校验并写入 `tool_calls (caller, dedup_key)`，创建或更新消息/证据/流记录，追加 `events` 记录 |
 | **观察到人工投递标记** | `messages.state: Queued → Delivered`，将 `turns.delivered_message_id` 与 `messages.delivered_turn_id` 双向关联，追加事件 |
-| **API 驱动器发起轮次** | 创建 `attempts` 执行尝试记录并提交事务；随后调用 Harness 接口，拿到原生 `turn_id` 后立即补写关联 |
-| **API 驱动轮次完成** | 写入原生输出与用量至 `turns`，更新 `attempts` 与关联 `messages` 状态为 `Replied`，检索并唤醒 `waiting_on_json` 匹配的订阅者 |
-| **观察或登记到订阅会话回复** | `messages.state: Delivered → Replied`，追加事件，检索并唤醒等待该消息的订阅者 |
+| **会话驱动器发起轮次** | 创建 `attempts` 执行尝试记录并提交事务；随后调用 Harness 接口，拿到原生 `turn_id` 后立即补写关联 |
+| **驱动轮次完成** | 写入原生输出与用量至 `turns`，更新 `attempts` 与关联 `messages` 状态为 `Replied`，检索并唤醒 `waiting_on_json` 匹配的订阅者 |
+| **观察或登记到人工推进会话的回复** | `messages.state: Delivered → Replied`，追加事件，检索并唤醒等待该消息的订阅者 |
 
 **外部副作用三阶段协议**：对于发往外部系统的动作（如在 GitHub Issue 下发表评论），经 Tier 2 批准后，执行器严格按**“先在事务内持久化启动意图 → 调用外部接口 → 持久化执行结果”**三步执行。若守护进程在第二步期间崩溃，重启后发现“有意图无结果”时，**必须先查询外部系统核实动作是否已生效**：已生效则幂等补记完成状态；确认未生效才发起重试；外部状态无法唯一核实时一律转入 `NeedsConfirmation` 交操作者裁决。
 
@@ -353,11 +353,11 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 
 | 运行场景 | 拦截与回调机制 | 降级与阻塞语义 |
 | --- | --- | --- |
-| **订阅会话（Codex / agy）** | 用户级 `PreToolUse` Hook（Codex `~/.codex/hooks.json`，agy `~/.gemini/config/hooks.json`） | 未关联工作流的普通日常会话直接放行，沿用 Harness 原生权限；已关联 Consign 工作流的会话按上下文规则裁决；若守护进程未启动则安全退回 Harness 默认策略 |
+| **观察模式（Codex / agy）** | 用户级 `PreToolUse` Hook（Codex `~/.codex/hooks.json`，agy `~/.gemini/config/hooks.json`） | 未关联工作流的普通日常会话直接放行，沿用 Harness 原生权限；已关联 Consign 工作流的会话按上下文规则裁决；若守护进程未启动则安全退回 Harness 默认策略 |
 | **API 驱动的 Codex 会话** | `codex app-server` 异步审批回调 `item/commandExecution/requestApproval` | 命中 Tier 2 时在轮次内挂起等待，操作者通过人类接口批准或拒绝后，驱动器向 `app-server` 回传裁决，当前轮次无缝继续 |
 | **API 驱动的 agy 会话** | 全局或工作区级同步 `PreToolUse` Hook | 同步 Hook 有约 100ms 超时预期：命中 Tier 2 时立即返回 `deny` 并在后台创建 `approvals` 审批单；待操作者批准后写入一次性放行令牌（`grant_once_key`），并由驱动器自动续接下一轮 |
 
-**硬性安全底线**：凡是由 Consign 自动唤醒的 API 驱动会话，在守护进程或 Decision API 不可达时，所有受策略管控的操作一律**拒绝执行（Fail-closed）**。
+**硬性安全底线**：凡是由 Consign 自动唤醒的 驱动模式会话，在守护进程或 Decision API 不可达时，所有受策略管控的操作一律**拒绝执行（Fail-closed）**。
 
 ### 5.3 工程决定的三层执行体系
 
@@ -375,28 +375,30 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | --- | --- |
 | **双通道监听分离** | 供 MCP、Hook 与后台处理器调用的**机器/只读接口**（`query.sock` 等），与供确认、审批、定决定、固定片段使用的**人类特权接口**（`operator.sock`）物理分开监听 |
 | **机器接口仅限提议与登记** | 机器接口在协议层不包含任何能够将消息从 `Held` 改为 `Queued`、或将审批单改为 `Approved` 的方法 |
-| **特权接口与沙箱路径隔离** | API 会话强制运行在禁网且限定工作区可写的沙箱内，Consign 状态目录与 socket 置于沙箱可写范围之外；人类接口可进一步启用独立鉴权凭据，确保 Harness 工具子进程不可读、不可达 |
+| **特权接口与沙箱路径隔离** | 驱动模式会话强制运行在禁网且限定工作区可写的沙箱内，Consign 状态目录与 socket 置于沙箱可写范围之外；人类接口可进一步启用独立鉴权凭据，确保 Harness 工具子进程不可读、不可达 |
 | **`origin` 服务端强制标注** | 所有消息与轮次的 `origin` 字段一律由服务端根据接入通道与认证身份直接写入，完全忽略客户端请求体中的自报来源 |
-| **API 凭据隔离与子进程环境清洗** | 守护进程用于驱动 API 会话和后台处理器的 API key 仅保存在守护进程内存中，绝不注入被驱动会话的工具执行环境；驱动器派生子进程时主动清理 `GH_TOKEN`、SSH 代理及 `git push` 等外部发布凭据 |
+| **API 凭据隔离与子进程环境清洗** | 守护进程用于会话驱动和后台处理的 API key 仅保存在守护进程内存中，绝不注入被驱动会话的工具执行环境；驱动器派生子进程时主动清理 `GH_TOKEN`、SSH 代理及 `git push` 等外部发布凭据 |
 | **`app-server` 控制通道保护** | Codex `app-server` 优先采用 `0600` 权限的本地 Unix socket 通信；若使用本地 WebSocket 则强制启用 Capability Token，且该 Token 绝不进入工具子进程环境变量 |
 | **独立系统用户部署** | 生产级高安全部署下，`consign daemon` 以独立系统用户运行，人类特权接口仅对操作者所属的桌面/终端登录会话开放 |
 
 ---
 
-## 6. API 会话驱动与生命周期管理
+## 6. 会话驱动与生命周期管理
 
-携带 API key 启动的受控会话（`sessions.mode = driven`）由 Consign 自动唤醒推进，支撑无人值守的多环节交接、异构交叉复核与确定性规则流水线；**所有消费级订阅会话（`mode = observed`）严禁进入驱动器调度。**
+驱动模式（`sessions.mode = driven`）通过官方执行接口承接自动委派。驱动器在发起轮次前检查接入准入，支持的接口可以承载外层模型或规则分派的完整任务。观察模式（`mode = observed`）由操作者推进。
 
 ### 6.1 驱动传输协议
+
+终端宿主负责会话驻留和人工操作。自动派发使用 Harness 提供的协议响应来核对轮次启动、审批和结果。
 
 | 目标 Harness | 首选受控传输方式 | 关键控制能力与约束 |
 | --- | --- | --- |
 | **Codex** | `codex app-server`（每节点单常驻进程，由 daemon 或 `consign worker` 托管；备用回退为 `codex exec --json --output-schema`） | 支持线程创建（`thread/start`）、恢复、原生分叉（`thread/fork`，保留 `forkedFromId`）、轮次级 `outputSchema` 结构化输出、轮内命令审批回调、流式事件与 token 用量通知，以及 TUI `codex resume --remote` 实时共享同一线程。**严禁使用 `ephemeral: true` 临时线程**（临时线程不支持读取历史 turns，也无法 fork，见附录 A.1） |
-| **agy** | Headless 流式模式：`agy --output-format stream-json --json-schema <file> --print "<prompt>"`；多轮交互启用 `--input-format stream-json` 保持 stdin 打开 | 支持 `--conversation <id>` 续接会话并命中上下文缓存、最终 `result` 事件直接产出解析好的 `structured_output` JSON 对象，且 Headless 模式下 `PreToolUse` Hook 照常生效 |
+| **agy** | 官方 ACP 或 headless CLI。Headless 流式模式使用 `agy --output-format stream-json --json-schema <file> --print "<prompt>"`；多轮交互启用 `--input-format stream-json` 保持 stdin 打开 | 支持 `--conversation <id>` 续接会话并命中上下文缓存、最终 `result` 事件直接产出解析好的 `structured_output` JSON 对象，且 Headless 模式下 `PreToolUse` Hook 照常生效 |
 
 ### 6.2 轮次入账与崩溃恢复核对
 
-驱动器在唤醒 API 会话前，严格按照 4.5 节的事务契约先行写入 `attempts` 表（记录 `message_id`、`session_id`、`status = starting`），事务提交后再调用 Harness 启动轮次，并在收到启动响应中的原生轮次 ID（`native_turn_id`）后立即补写回 `attempts` 与 `turns`。轮次完成上报时校验该 `attempt_id` 仍为当前活动尝试，重复上报直接幂等返回已登记结果。
+驱动器在启动轮次前，严格按照 4.5 节的事务契约先行写入 `attempts` 表（记录 `message_id`、`session_id`、`status = starting`），事务提交后再调用 Harness 启动轮次，并在收到启动响应中的原生轮次 ID（`native_turn_id`）后立即补写回 `attempts` 与 `turns`。轮次完成上报时校验该 `attempt_id` 仍为当前活动尝试，重复上报直接幂等返回已登记结果。
 
 **崩溃后状态核对协议**：守护进程重启后，扫描所有处于未完成状态的 `attempts` 记录。绝不盲目重发，而是先凭已保存的 `native_turn_id`（若崩溃发生在补写 `native_turn_id` 之前，则按会话历史末尾轮次时间戳与输入内容比对）向 Codex 线程历史接口或 agy 的 `transcript_full.jsonl` 查询真实状态：
 
@@ -407,20 +409,21 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | **确认原生轮次从未启动** | 将尝试标记为中止，关联消息安全退回 `Queued` 重新排队 |
 | **状态无法唯一判定** | 停止自动重试，将关联消息转入 `NeedsConfirmation`，交由操作者核对现场后拍板 |
 
-### 6.3 操作者随时接管与归还
+### 6.3 操作者接管与归还
 
-当操作者需要中途介入某个正在被驱动的 API 会话时：
+当操作者需要介入一个支持会话交接的执行端时：
 
-1. **接管（Takeover）**：守护进程暂停向该会话派发新消息，等待当前正在运行的轮次自然结束后释放控制租约；操作者通过 `codex resume --remote <addr> <thread_id>` 或 agy 原生 TUI 直接打开该会话进行交互。
+1. **接管（Takeover）**：守护进程暂停向该会话派发新消息，等待当前正在运行的轮次自然结束后释放控制租约；操作者通过支持恢复该会话的客户端接手。对于 AGY，需要按接入方式验证 ACP 或 headless 会话能否用同一个 ID 在原生 TUI 中恢复。
 2. **接管期间留痕**：操作者在接管期间发起的所有轮次均记为 `origin = operator`。其中 Codex 经由共享的 `app-server` 实时推送事件入账，agy 则在归还时由观察器按日志游标增量补录。
 3. **幂等归还（Return）**：实时入账与日志观察补录统一按唯一键 `(session_id, native_turn_id)` 幂等合并至同一条 `turns` 记录，绝不产生重复轮次。操作者归还会话后，守护进程恢复对该会话的自动投递；若归还时存在状态不明的中间轮次，先交操作者确认后再恢复队列。
 
 ### 6.4 自动循环护栏与凭据合规
 
-- **工作区与网络隔离**：所有 API 驱动会话默认置于 `workspace-write` 且禁用网络的沙箱内；只读审查环节分配临时的 detached `git worktree`，代码修改环节为每条工作流分配独立的专属 `worktree`（记录于 `worktrees` 表）。
+- **工作区与网络隔离**：所有驱动模式会话默认置于 `workspace-write` 且禁用网络的沙箱内；只读审查环节分配临时的 detached `git worktree`，代码修改环节为每条工作流分配独立的专属 `worktree`（记录于 `worktrees` 表）。
 - **单流预算守卫**：每条工作流在 `streams.budget_json` 中配置 API 消耗上限；驱动器根据 Harness 实时上报的 token 用量（如 Codex 的 `thread/tokenUsage/updated`）累加写入 `turns.usage_json`，一旦触及预算阈值，后续自动消息立即转入 `Held`。
 - **跳数熔断与输出关口**：连续自动交接达到 `hop_limit`、触发外部副作用或未通过输出关口 diff 核验时，自动挂起并转交操作者。
-- **凭据合规**：驱动器仅接受显式配置的按量计费 API key（Codex 使用 OpenAI API key 接入 `app-server`；agy 使用 Gemini API key 配合 `modelProvider=gemini`），账本仅记录凭据类别，彻底隔离任何消费级订阅登录态。参考文档：
+- **接入与凭据**：按 Harness、官方接口、认证方式和适用条款配置自动委派准入。对 AGY，使用原版官方 ACP 或 headless CLI 委派任务，认证由官方运行时处理。凭据留在授权的运行环境，个人订阅额度不得跨用户共享、汇集或转售。账本只记认证方式。驱动器将 AGY 作为独立执行端，禁止把它用作外层循环的裸模型推理后端。参考文档：
+  - [Antigravity 附加服务条款 §6](https://antigravity.google/terms/)
   - [Codex 非交互模式文档](https://learn.chatgpt.com/docs/non-interactive-mode)
   - [Antigravity CLI 安装与认证](https://antigravity.google/docs/cli/install/)
   - [Antigravity ACP 协议说明](https://antigravity.google/docs/cli/acp)
@@ -458,7 +461,7 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | 表名 | 核心字段与约束 | 职责说明 |
 | --- | --- | --- |
 | `observation_config` | `singleton (PK=1), source_root` | 确保每个状态目录唯一绑定一个原生会话观察根目录 |
-| `sessions` | `id (PK), node_id, harness, native_id (UNIQUE), mode, source_path, transcript_cursor, last_line, prefix_hash, active_turn, cli_version, cwd, github_repo, device, inode, source_size, source_stamp, parent_session_id, stream_id, worktree_id, lease_owner, lease_until` | 原生会话元数据与增量观察游标：`mode` 区分 `observed`（订阅）与 `driven`（API 驱动）；`prefix_hash` 校验 JSONL 前缀是否被改写；租约字段仅用于 `driven` 会话 |
+| `sessions` | `id (PK), node_id, harness, native_id (UNIQUE), mode, source_path, transcript_cursor, last_line, prefix_hash, active_turn, cli_version, cwd, github_repo, device, inode, source_size, source_stamp, parent_session_id, stream_id, worktree_id, lease_owner, lease_until` | 原生会话元数据与增量观察游标：`mode` 区分 `observed`（观察）与 `driven`（驱动）；`prefix_hash` 校验 JSONL 前缀是否被改写；租约字段仅用于 `driven` 会话 |
 | `transcript_lines` | `session_id, line, raw (BLOB)`，`PK (session_id, line) WITHOUT ROWID` | 按 1-based 行号保存已导入的原始 JSONL 字节，支撑未固定片段的实时读取与 SHA-256 校验 |
 | `turns` | `session_id, native_turn_id, origin, first_line, last_line, started_at, ended_at, status, raw_input, input_line, raw_output, output_line, usage_json, responds_to_turn_id, delivered_message_id, attempt_id, resolved_context_json, decision_version, exit_detail, rate_limit_json`，`PK (session_id, native_turn_id) WITHOUT ROWID` | 统一到轮次粒度的结构化记录：`origin` 为 `operator` 或 `driver`；`input_line / output_line` 指向首条输入与最终输出所在行以生成单行 Span 链接；唯一复合主键保证实时入账与观察补录幂等合并 |
 | `mentions` | `session_id, source, target, target_kind`，`PK (source, target) WITHOUT ROWID` | 双向提及与反向索引（`target_kind` 区分 `consign` 与 `github` 等），纯派生投影数据，可随时重建 |
@@ -474,11 +477,11 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | `handlers` | `handle (PK), kind, config_json, trigger` | `@name` 命名流程入口定义：`kind` 为 `template / rule / api_consumer`；`trigger` 为 `manual / auto` |
 | `subscriptions` | `id (PK), subscriber, subject, cursor, batch_policy_json, waiting_on_json, created_at` | 持久消费者状态：订阅目标流或地址、消费游标、批量防抖策略及跨重启的持久等待条件 |
 | `messages` | `id (PK), stream, origin, from_ref, to_ref, intent, refs_json, state, idempotency_key, confirmed_decision_version, expected_stream_seq, delivered_turn_id, reply_to, attempts, timeout_at` | 意图消息信封：`origin` 由服务端按通道强制写入（`human / session / handler / rule / watcher`）；`to_ref` 支持任意端点地址 |
-| `attempts` | `id (PK), message_id, session_id, native_turn_id, status, started_at, ended_at` | API 驱动器发起的单次轮次执行尝试，用于崩溃恢复核对与完成上报去重 |
+| `attempts` | `id (PK), message_id, session_id, native_turn_id, status, started_at, ended_at` | 会话驱动器发起的单次轮次执行尝试，用于崩溃恢复核对与完成上报去重 |
 | `tool_calls` | `id (PK), caller, tool, dedup_key, args_hash, result_json, created_at`，`UNIQUE (caller, dedup_key)` | MCP 写入工具调用日志与幂等去重缓存 |
 | `decisions` | `id (PK), scope, scope_id, body, effect, status, supersedes_id, source_msg_id, created_at` | 工程决定表：`scope` 区分 `turn / stream / repo`；`effect` 为 `narrowing` 或 `other`（默认 `other`） |
 | `evidence` | `id (PK), stream_id, kind, summary, artifact_ids, decision_version, env_json, stale_reason` | 绑定不可变产物引用的工程证据，底层快照变更时自动填写 `stale_reason` |
-| `worktrees` | `id (PK), node_id, repo, path, base_rev, created_at, create_ms, size_bytes, removed_at` | 为 API 驱动会话分配的隔离 Git Worktree 生命周期记录 |
+| `worktrees` | `id (PK), node_id, repo, path, base_rev, created_at, create_ms, size_bytes, removed_at` | 为 驱动模式会话分配的隔离 Git Worktree 生命周期记录 |
 | `approvals` | `id (PK), point, stream_id, session_id, subject_json, state, decided_by, grant_once_key, created_at` | Tier 2 人工审批单及一次性放行令牌 |
 | `locks` | `name (PK), node_id, holder, acquired_at, heartbeat_at` | 跨会话排他资源锁 |
 | `policy_audit` | `id (PK), ts, point, stream_id, session_id, rule_id, tier, verdict, latency_ms, subject_json` | Decision API 策略裁决全量审计日志 |
@@ -487,9 +490,9 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 
 ## 8. 端到端协作流程示例
 
-### 8.1 跨会话缺陷关联与证据交接（纯订阅会话）
+### 8.1 跨会话缺陷关联与证据交接（人工推进）
 
-1. **自动建链**：操作者在两个独立的 Codex 订阅会话中分别排查 `#901` 与 `#907`。守护进程后台增量导入原生日志，根据会话所属仓库自动将短引用规范化为 `github:owner/repo#901` 与 `github:owner/repo#907` 并建立提及索引。
+1. **自动建链**：操作者在两个独立的 Codex 原生会话中分别排查 `#901` 与 `#907`。守护进程后台增量导入原生日志，根据会话所属仓库自动将短引用规范化为 `github:owner/repo#901` 与 `github:owner/repo#907` 并建立提及索引。
 2. **追问留痕**：`#901` 会话首轮分析仅复述了末端断言失败，操作者判断停在表面，继续追问上游路由原因；观察器将该轮记为 `origin = operator`，并将 `responds_to_turn_id` 指向首轮。
 3. **跨会话反查**：操作者在 `#901` 会话中随口提到“这和 #907 是不是同一回事”，`github:owner/repo#907` 的 `backlinks` 列表中随即自动出现指向 `#901` 该轮次的反向链接。
 4. **片段固定与意图投递**：`#901` 会话定位出路由筛选规则缺陷后，将该轮核心分析固定为不可变的 `transcript_span`，调用 `send` 向 `#907` 会话投递一条意图消息（附带该片段链接），经操作者确认后进入 `Queued`。
@@ -499,15 +502,15 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 ### 8.2 通过 `@review` 触发单环节独立审查与血缘冲突检出
 
 1. **发起审查**：操作者（或上游规则）向 `@review` 投递意图消息，附上当前未提交改动生成的 `git_snapshot` 引用。
-2. **独立审查交付**：`@review` 模板处理器渲染出标准审查指令。当目标为订阅会话时，操作者将其送入一个全新的独立会话执行审查；审查模型仅读取 `git_snapshot` 与当前有效决定，不继承作者会话的对话历史，完成后调用 `record_evidence` 登记三条审查发现。
+2. **独立审查交付**：`@review` 模板处理器渲染出标准审查指令。当目标处于观察模式时，操作者将其送入一个全新的独立会话执行审查；审查模型仅读取 `git_snapshot` 与当前有效决定，不继承作者会话的对话历史，完成后调用 `record_evidence` 登记三条审查发现。
 3. **取舍转化为决定与血缘告警**：操作者在界面上勾选采纳其中两条发现，确认为工作流决定（`decision_version` 递增），并向修复会话发出修改意图；修复完成后再发起独立复核。若操作者误将复核消息送入了处于作者或修复者血缘链内的会话，观察器立即检出利益冲突并在界面上高亮告警。
 4. **过期自动传播**：修复会话产出新的 `git_snapshot` 后，此前绑定在旧快照上的审查发现自动标记为 `stale`。
 
-### 8.3 基于 API 会话的自动异构交叉复核
+### 8.3 基于 驱动模式会话的自动异构交叉复核
 
-1. **事件触发**：操作者在 Codex 订阅会话中完成缺陷修复，模型调用 `record_evidence` 登记新代码快照。
-2. **异构派发**：订阅了该工作流证据事件的 `@review` 规则处理器被自动唤醒，向一个由 Gemini API key 启动、且不在作者血缘链中的 agy 会话投递复核意图。
-3. **自动唤醒与独立核验**：API 唤醒驱动器在隔离的只读 worktree 中自动唤醒 agy 会话；agy 会话在 `Queued → InProgress` 事务中锁定当前 `decision_version`，调用 `resolve` 拉取代码快照与有效决定，完成独立复核后调用 `record_evidence` 登记结论。
+1. **事件触发**：操作者在 Codex 原生会话中完成缺陷修复，模型调用 `record_evidence` 登记新代码快照。
+2. **异构派发**：订阅了该工作流证据事件的 `@review` 规则处理器被自动唤醒，通过已准入的官方接口向独立的 AGY 会话委派复核任务。
+3. **自动唤醒与独立核验**：会话驱动器在隔离的只读 worktree 中自动唤醒 agy 会话；agy 会话在 `Queued → InProgress` 事务中锁定当前 `decision_version`，调用 `resolve` 拉取代码快照与有效决定，完成独立复核后调用 `record_evidence` 登记结论。
 4. **关口分流**：复核轮次完成后，若全部通过则由规则提出下一步合并建议；若发现违背决定或存在新缺陷，则自动汇总差异并将消息转入 `Held` 交操作者拍板。全程受跳数上限与单流 API 预算硬性约束。
 
 ---
@@ -519,10 +522,10 @@ Decision API 根据 `caller` 自动反查该会话绑定的工作流（`stream_i
 | **Harness 原生日志格式随版本变化** | 观察层仅提取轮次级最小公共字段，轮次内部保持原生 JSONL 行并通过 Span 访问；记录产生日志的 `cli_version`；已固定片段独立保存在 `blobs` 表中，与原文件解耦 |
 | **模型漏调工具或参数传入不当** | 基础轨迹观察完全不依赖模型是否调用 MCP，出处与提及从原生日志兜底提取；所有写入工具由服务端校验哈希与状态并强制幂等去重，非法调用直接拒绝 |
 | **客户端伪造会话身份或消息来源** | 自报身份仅作审计参考；读取权限按连接校验；所有 `origin` 字段由服务端按受信任通道直接写入；机器接口在协议上无权执行确认或批准 |
-| **消费级订阅条款合规风险** | 严格区分 `observed` 与 `driven` 模式：Consign 仅自动唤醒自身携带 API key 启动的会话；所有订阅会话每一轮均由操作者在官方客户端内亲自触发 |
+| **自动委派准入** | 按 Harness、接口、认证方式和适用条款检查驱动资格。AGY 通过原版官方接口执行完整委派任务。 |
 | **驱动器依赖的 Harness 非交互接口变更** | 驱动层保持极薄适配并记录 CLI 版本；Codex `app-server` 不可用时可平滑回退至 `codex exec --json` |
 | **全自动协作陷入模型互辩或死循环** | 默认单环节独立交接；在 `Proposed` 阶段强制执行 `hop_limit` 连续跳数熔断；辅以禁网沙箱、单流预算上限与副作用人工审批兜底（见 6.4 节） |
-| **操作者接管 API 会话导致账本断档或重复** | 接管期间暂停自动投递，实时事件与归还时的日志游标扫描按 `(session_id, native_turn_id)` 唯一键幂等合并（见 6.3 节） |
+| **操作者接管会话导致账本断档或重复** | 接管期间暂停自动投递，实时事件与归还时的日志游标扫描按 `(session_id, native_turn_id)` 唯一键幂等合并（见 6.3 节） |
 | **提及索引随时间膨胀或产生噪声** | 索引仅忠实记录指向关系，因果相关性交由读者判断；`resolve` 与 `backlinks` 均设有严格的内容截断上限与游标分页 |
 | **Shell 命令字符串匹配被变形绕过** | 绝不把正则匹配当成唯一边界：操作系统级沙箱守住物理硬边界，Decision API 拦截常见越界，输出关口在事后对照决定审查真实 Git diff（见 5.3 节） |
 | **排队消息按过期决定或过期代码执行** | 基于 `decision_version` 与引用哈希的乐观并发准入：非收窄型决定变更或快照失效时自动拦截并退回 `Held`（见 4.4 节） |
